@@ -13,6 +13,7 @@ on:
       - 'videocall-meeting-types/**'
       - 'videocall-meeting-client/**'
       - 'videocall-cli/**'
+      - 'videocall-core/**'
       - 'dbmate/**'
       - 'default.nix'
       - 'release.nix'
@@ -41,6 +42,21 @@ jobs:
       - name: Teardown
         if: always()
         run: make check-backend-down
+
+  client-tests:
+    name: cargo check-client
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: videocall-rs
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - run: make check-client
 
   meeting-api-sqlite:
     name: meeting-api (sqlite)

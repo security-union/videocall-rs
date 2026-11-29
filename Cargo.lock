@@ -1686,6 +1686,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "correcto-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "987ad8ea0c2511e27ccf61bc8dd40e91c907544d3029d6b94e05b10a4c48377a"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cpal"
 version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8268,6 +8278,16 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "web-sys",
+]
+
+[[package]]
+name = "videocall-core"
+version = "0.1.0"
+dependencies = [
+ "correcto-core",
+ "protobuf",
+ "serde",
+ "videocall-types",
 ]
 
 [[package]]

@@ -5,6 +5,7 @@ members = [
     "meeting-api",
     "bot",
     "videocall-types",
+    "videocall-core",
     "videocall-meeting-types",
     "videocall-meeting-client",
     "videocall-client",
@@ -40,3 +41,13 @@ wasm-bindgen-futures = { version = "0.4.80" }
 wasm-bindgen = "0.2.130"
 web-transport-quinn = "0.8.1"
 lazy_static = "1.4.0"
+
+# videocall-core's exploration tests walk large state spaces; at opt-level 0
+# they take over a minute. Optimise only the model and its checker. Debug
+# assertions and overflow checks stay on (test profile default), so the
+# invariants the tests rely on still fire.
+[profile.test.package.videocall-core]
+opt-level = 3
+
+[profile.test.package.correcto-core]
+opt-level = 3

@@ -372,6 +372,8 @@ async fn cli_without_display_name_uses_the_account_name() {
     let room = "dev-auth-name-default";
     let device = insert_device(&pool, &unique_user(), Fixture::Live).await;
     let account_name = format!("Name of {}", device.user_id);
+    // The name rule refuses `@`, so the account name is signed without it.
+    let signed_name = account_name.replace('@', "");
     let join_uri = format!("/api/v1/meetings/{room}/join");
     let status_uri = format!("/api/v1/meetings/{room}/status");
     let status = || {
@@ -387,10 +389,10 @@ async fn cli_without_display_name_uses_the_account_name() {
     )
     .await)
     .await;
-    assert_eq!(token_name(&joined), account_name);
+    assert_eq!(token_name(&joined), signed_name);
     assert_eq!(
         token_name(&ok(send(&state, status()).await).await),
-        account_name
+        signed_name
     );
 
     open_meeting(&state, room, true).await;
@@ -403,7 +405,7 @@ async fn cli_without_display_name_uses_the_account_name() {
     assert_eq!(waiting["status"], "waiting");
     let observer = waiting["observer_token"].as_str().expect("observer token");
     let observer = jsonwebtoken::dangerous::insecure_decode::<Value>(observer).unwrap();
-    assert_eq!(observer.claims["display_name"], account_name.as_str());
+    assert_eq!(observer.claims["display_name"], signed_name.as_str());
     db::participants::admit(
         &pool,
         meeting(&pool, room).await.unwrap().id,
@@ -414,7 +416,7 @@ async fn cli_without_display_name_uses_the_account_name() {
     .expect("admitted");
     assert_eq!(
         token_name(&ok(send(&state, status()).await).await),
-        account_name
+        signed_name
     );
 
     delete_device_data(&pool, &[&device.user_id]).await;

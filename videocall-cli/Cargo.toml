@@ -36,20 +36,50 @@ url = "2.4.1"
 thiserror = "1.0.51"
 cpal = "0.15.2"
 ropus = "0.12"  # Pure-Rust Opus encoding
-image = "0.25.5"
 # Pure-Rust VP9 encoding. Default features pull in zero C dependencies; the
 # libvpx backend is opt-in via the `libvpx` feature below.
 videocall-codecs = { path = "../videocall-codecs", version = "0.1.18" }
+# The camera's rate control, the browser's: the algorithm plus the `client`
+# glue (camera controller, viewer estimators, diagnostics wire encoding).
+videocall-rate-control = { path = "../videocall-rate-control", version = "0.1.0", features = ["client"] }
 videocall-nokhwa = { path = "nokhwa", version = "0.10.10", features = ["input-native", "output-threaded"] }
 # Device-key login (`videocall-cli auth ...`) and meeting join: all HTTP to
 # meeting-api goes through videocall-meeting-client.
 videocall-meeting-client = { path = "../videocall-meeting-client", version = "0.2.0", features = ["device-session"] }
 videocall-meeting-types = { path = "../videocall-meeting-types", version = "0.3.0" }
 serde = { version = "1.0", features = ["derive"] }
+# Reads a room token's `exp` claim.
+serde_json = "1.0"
 toml = "0.8"
 secrecy = "0.10"
 lazy_static = { workspace = true }
 webbrowser = { version = "1", features = ["hardened"] }
+# `call` playback: one NetEq per peer, Opus via ropus (pure Rust). The
+# default `native` feature pulls axum/clap/tokio for the dashboard tools; we
+# need only the core and the Opus decoder. `neteq::ingest` is the RTP/RED
+# glue shared with the browser client.
+neteq = { path = "../neteq", version = "1.0.3", default-features = false, features = ["ropus"] }
+# Zero-copy payloads for the WebTransport writer.
+bytes = "1"
+# System root certificates for our own quinn client config.
+rustls-native-certs = "0.8"
+# The WebSocket fallback (UDP blocked): the relay's `/lobby` over TLS. Only
+# the handshake feature, no TLS backend of its own: we hand it a stream
+# from tokio-rustls, built on the same rustls provider, roots and
+# verifier as the WebTransport path, so no second crypto provider enters
+# the tree.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26", default-features = false }
+# `videocall-cli meeting join` terminal UI. ratatui 0.30 renders through crossterm
+# 0.29; the explicit crossterm line adds `event-stream` for async input.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+futures = { version = "0.3.31", default-features = false, features = ["std"] }
+unicode-width = "0.2.3"
+unicode-segmentation = "1.13.3"
+# Participant labels: NFC and general categories for dropping Cf/Co/Cn.
+unicode-normalization = "0.1.25"
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 
 # geteuid() for the key file's ownership check.
 [target.'cfg(unix)'.dependencies]
@@ -65,10 +95,21 @@ keyring = { version = "3.6", features = ["apple-native"] }
 keyring = { version = "3.6", features = ["windows-native"] }
 
 [dev-dependencies]
+# `test-util`: paused time for the driver's timer and run-loop tests.
+tokio = { version = "1.32.0", features = ["full", "test-util"] }
+# `test-utils`: test pictures and recorded libvpx VP9 streams
+# (`testing::fixtures`), all pure Rust: tests never link libvpx.
+videocall-codecs = { path = "../videocall-codecs", version = "0.1.18", features = ["test-utils"] }
 tempfile = "3"
 serde_json = "1"
 httpdate = "1"
 
+
+# The client core: every call decision, as one pure state machine the
+# driver in `src/driver` runs.
+[dependencies.videocall-core]
+path = "../videocall-core"
+version = "0.1.0"
 
 [dependencies.videocall-types]
 path = "../videocall-types"

@@ -27,8 +27,6 @@ lazy_static! {
     pub(crate) static ref DISPLAY: Option<String> = env::var("DISPLAY").ok();
     pub(crate) static ref WAYLAND_DISPLAY: Option<String> = env::var("WAYLAND_DISPLAY").ok();
     pub(crate) static ref VIDEOCALL_CONFIG_DIR: Option<String> = env::var(CONFIG_DIR_ENV).ok();
-    pub(crate) static ref XDG_CONFIG_HOME: Option<String> = env::var("XDG_CONFIG_HOME").ok();
-    pub(crate) static ref APPDATA: Option<String> = env::var("APPDATA").ok();
 }
 
 pub(crate) fn env_lookup(key: &str) -> Option<String> {
@@ -37,8 +35,6 @@ pub(crate) fn env_lookup(key: &str) -> Option<String> {
         "DISPLAY" => DISPLAY.clone(),
         "WAYLAND_DISPLAY" => WAYLAND_DISPLAY.clone(),
         CONFIG_DIR_ENV => VIDEOCALL_CONFIG_DIR.clone(),
-        "XDG_CONFIG_HOME" => XDG_CONFIG_HOME.clone(),
-        "APPDATA" => APPDATA.clone(),
         _ => {
             debug_assert!(false, "env_lookup: no static for {key}");
             None

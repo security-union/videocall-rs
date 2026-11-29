@@ -6,7 +6,8 @@ client. You bring the sockets, the camera and the screen, and it tells you what 
 So if you are writing a client (a robot, a bot, a native app, a terminal UI), you don't
 have to work out again when to reconnect, which relay to pick, or what to do when the mic
 somebody just selected fails to open. You tell the crate what happened and it hands you
-back a list of things to do.
+back a list of things to do. The terminal client, `videocall-cli meeting join`, is the
+first client that drives it.
 
 ## How you use it
 

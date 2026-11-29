@@ -695,7 +695,6 @@ impl MicrophoneEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::neteq_audio_decoder::NetEqAudioPeerDecoder;
     use wasm_bindgen_test::*;
 
     #[wasm_bindgen_test]
@@ -826,7 +825,13 @@ mod tests {
         let packed = pack_redundant_audio(primary, &redundant);
 
         // Unpack using the decoder's function
-        let result = NetEqAudioPeerDecoder::unpack_red_audio_public(&packed);
+        let result = neteq::ingest::unpack_red(&packed).map(|red| {
+            (
+                red.primary.to_vec(),
+                red.redundant_seq,
+                red.redundant.to_vec(),
+            )
+        });
         assert!(
             result.is_some(),
             "unpack should succeed for valid packed data"
@@ -847,7 +852,13 @@ mod tests {
         };
 
         let packed = pack_redundant_audio(&primary, &redundant);
-        let result = NetEqAudioPeerDecoder::unpack_red_audio_public(&packed);
+        let result = neteq::ingest::unpack_red(&packed).map(|red| {
+            (
+                red.primary.to_vec(),
+                red.redundant_seq,
+                red.redundant.to_vec(),
+            )
+        });
         assert!(result.is_some());
 
         let (unpacked_primary, unpacked_seq, unpacked_redundant) = result.unwrap();

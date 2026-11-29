@@ -28,12 +28,12 @@
 //! - `backlog_ms`: the standing queue the viewer sees. Only meaningful next
 //!   to a capacity.
 
-use videocall_rate_control::Report;
+use crate::Report;
 use videocall_types::protos::diagnostics_packet::{DiagnosticsPacket, VideoMetrics};
 use videocall_types::protos::media_packet::media_packet::MediaType;
 
 /// Puts `report` on `metrics`. `None` writes the "no report" encoding.
-pub(crate) fn write_report(metrics: &mut VideoMetrics, report: Option<Report>) {
+pub fn write_report(metrics: &mut VideoMetrics, report: Option<Report>) {
     match report {
         Some(report) => {
             metrics.capacity_kbps = report.capacity_kbps();
@@ -49,7 +49,7 @@ pub(crate) fn write_report(metrics: &mut VideoMetrics, report: Option<Report>) {
 /// The report `metrics` carries, if any. A capacity of 0 is "no report",
 /// whatever the backlog says; `NO_CEILING_KBPS` is a report without a
 /// ceiling (the crate's `from_wire` maps it).
-pub(crate) fn read_report(metrics: &VideoMetrics) -> Option<Report> {
+pub fn read_report(metrics: &VideoMetrics) -> Option<Report> {
     (metrics.capacity_kbps > 0)
         .then(|| Report::from_wire(metrics.capacity_kbps, metrics.backlog_ms))
 }
@@ -60,10 +60,7 @@ pub(crate) fn read_report(metrics: &VideoMetrics) -> Option<Report> {
 /// Diagnostics reach the whole room, so most packets are about other
 /// participants' streams; before the server assigned our session none can
 /// be about ours.
-pub(crate) fn camera_report_for(
-    packet: &DiagnosticsPacket,
-    own_session: Option<u64>,
-) -> Option<Report> {
+pub fn camera_report_for(packet: &DiagnosticsPacket, own_session: Option<u64>) -> Option<Report> {
     let own_session = own_session?;
     // Compared as a number: no string built per packet.
     if packet.media_type.enum_value_or_default() != MediaType::VIDEO
@@ -126,7 +123,7 @@ mod tests {
         write_report(&mut metrics, Some(no_ceiling(0.0)));
         assert_eq!(
             (metrics.capacity_kbps, metrics.backlog_ms),
-            (videocall_rate_control::NO_CEILING_KBPS, 0)
+            (crate::NO_CEILING_KBPS, 0)
         );
         assert_eq!(read_report(&metrics), Some(no_ceiling(0.0)));
     }
@@ -138,7 +135,7 @@ mod tests {
         write_report(&mut metrics, Some(no_ceiling(120.0)));
         assert_eq!(
             (metrics.capacity_kbps, metrics.backlog_ms),
-            (videocall_rate_control::NO_CEILING_KBPS, 120)
+            (crate::NO_CEILING_KBPS, 120)
         );
         assert_eq!(read_report(&metrics), Some(no_ceiling(120.0)));
     }

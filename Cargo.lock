@@ -8409,6 +8409,11 @@ dependencies = [
 [[package]]
 name = "videocall-rate-control"
 version = "0.1.0"
+dependencies = [
+ "log",
+ "protobuf",
+ "videocall-types",
+]
 
 [[package]]
 name = "videocall-sdk"

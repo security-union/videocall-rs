@@ -29,23 +29,21 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use videocall_rate_control::{
+use crate::{
     default_tiers, encoder_bitrate_bps, FrameDecision, FrameGate, LimitSource,
     MultiViewerPublisher, PublisherConfig, Report, Tier,
 };
 
-use crate::adaptive_quality_constants::{
-    CAMERA_KEYFRAME_INTERVAL_SECS, DIAGNOSTICS_REPORT_INTERVAL_MS,
-};
+use super::{CAMERA_KEYFRAME_INTERVAL_SECS, DIAGNOSTICS_REPORT_INTERVAL_MS};
 
 /// Capture rate assumed until the camera reports one.
-pub(crate) const DEFAULT_CAMERA_FPS: f64 = 30.0;
+pub const DEFAULT_CAMERA_FPS: f64 = 30.0;
 
 /// Reports from one viewer closer together than this are dropped, except
 /// the one that starts a backlog: an honest viewer sends one per report
 /// period plus at most one early report in between, and the early one can
 /// land right after a periodic one.
-pub(crate) const MIN_REPORT_SPACING_MS: f64 = DIAGNOSTICS_REPORT_INTERVAL_MS as f64 / 2.0;
+pub const MIN_REPORT_SPACING_MS: f64 = DIAGNOSTICS_REPORT_INTERVAL_MS as f64 / 2.0;
 
 /// The window the encoder reconfigure rate is measured over.
 const RECONFIGURE_RATE_WINDOW_MS: f64 = 10_000.0;
@@ -60,7 +58,7 @@ const RECONFIGURE_RATE_WINDOW_MS: f64 = 10_000.0;
 /// the probe step a little larger than intended. Before any RTT sample
 /// (election still running) it is 0, so the cycle is the report period
 /// alone; there are no reports to act on that early anyway.
-pub(crate) fn viewer_round_trip_ms(relay_rtt_ms: Option<f64>) -> f64 {
+pub fn viewer_round_trip_ms(relay_rtt_ms: Option<f64>) -> f64 {
     relay_rtt_ms
         .filter(|rtt| rtt.is_finite() && *rtt >= 0.0)
         .map_or(0.0, |rtt| 2.0 * rtt)
@@ -71,7 +69,7 @@ pub(crate) fn viewer_round_trip_ms(relay_rtt_ms: Option<f64>) -> f64 {
 /// the target and are ignored, so a real probe step always passes. A move
 /// down while draining applies at once whatever its size: the backlog is
 /// growing until it does.
-pub(crate) fn bitrate_change_applies(
+pub fn bitrate_change_applies(
     current_bps: u32,
     wanted_bps: u32,
     probe_fraction: f64,
@@ -90,7 +88,7 @@ pub(crate) fn bitrate_change_applies(
 /// Periodic camera keyframes, spaced in frame-timestamp time: frames the
 /// gate skips do not stretch the spacing.
 #[derive(Debug, Default)]
-pub(crate) struct KeyframeClock {
+pub struct KeyframeClock {
     last_keyframe_ms: Option<f64>,
 }
 
@@ -99,7 +97,7 @@ impl KeyframeClock {
     /// one, one [`CAMERA_KEYFRAME_INTERVAL_SECS`] after the last, or
     /// `forced` (a viewer's request, a resize). A timestamp that went back
     /// restarts the period.
-    pub(crate) fn is_keyframe(&mut self, timestamp_ms: f64, forced: bool) -> bool {
+    pub fn is_keyframe(&mut self, timestamp_ms: f64, forced: bool) -> bool {
         let interval_ms = CAMERA_KEYFRAME_INTERVAL_SECS * 1000.0;
         let due = forced
             || self
@@ -122,11 +120,11 @@ struct AcceptedReport {
 
 /// The least time between keyframe requests after refused hand-offs, ms:
 /// one report period.
-pub(crate) const KEYFRAME_REQUEST_SPACING_MS: f64 = DIAGNOSTICS_REPORT_INTERVAL_MS as f64;
+pub const KEYFRAME_REQUEST_SPACING_MS: f64 = DIAGNOSTICS_REPORT_INTERVAL_MS as f64;
 
 /// What happened to one encoded camera chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HandOff {
+pub enum HandOff {
     /// Numbered and handed to the transport.
     Sent,
     /// The send path refused it at once; its number is used by the next one.
@@ -157,7 +155,7 @@ pub(crate) enum HandOff {
 /// chunks are held, a request goes out again once a cycle has passed, so a
 /// request the encoder missed cannot stall the stream.
 #[derive(Debug, Default)]
-pub(crate) struct CameraOutput {
+pub struct CameraOutput {
     next: u64,
     awaiting_keyframe: bool,
     last_request_ms: Option<f64>,
@@ -167,7 +165,7 @@ impl CameraOutput {
     /// Hands one chunk off at `now_ms` with `send`, which builds the packet
     /// for the number it is given and returns whether the send path took
     /// it. Returns the outcome and whether to force a keyframe.
-    pub(crate) fn hand_off(
+    pub fn hand_off(
         &mut self,
         is_keyframe: bool,
         now_ms: f64,
@@ -204,8 +202,9 @@ impl CameraOutput {
 pub struct FramePlan {
     /// Hand the frame to the encoder. A skipped frame is closed unencoded.
     pub encode: bool,
-    /// Tier size cap (landscape; the encoder turns it to the frame).
+    /// Tier size cap (landscape; the encoder turns it to the frame): width.
     pub width: u32,
+    /// Tier size cap: height.
     pub height: u32,
     /// Tier frame rate, also the encoder's `framerate`.
     pub fps: f64,
@@ -232,7 +231,9 @@ pub enum ReportedCapacity {
 /// A limit on the camera's rate, for display: what set it and the rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimit {
+    /// What holds the rate.
     pub source: LimitSource,
+    /// The rate it holds it to, kbps.
     pub kbps: u32,
 }
 
@@ -245,8 +246,11 @@ pub struct CameraRateStats {
     pub encoder_bitrate_bps: u32,
     /// Current tier.
     pub tier_label: String,
+    /// Current tier's width.
     pub tier_width: u32,
+    /// Current tier's height.
     pub tier_height: u32,
+    /// Current tier's frame rate.
     pub tier_fps: f64,
     /// The combined report the publisher acts on: the lowest capacity and
     /// the largest backlog among the viewers.
@@ -1079,7 +1083,7 @@ mod tests {
     }
 
     fn no_ceiling(backlog_ms: u32) -> Report {
-        report(videocall_rate_control::NO_CEILING_KBPS, backlog_ms)
+        report(crate::NO_CEILING_KBPS, backlog_ms)
     }
 
     /// Frames sent from `from_ms` to `to_ms` at 30 fps; returns whether any

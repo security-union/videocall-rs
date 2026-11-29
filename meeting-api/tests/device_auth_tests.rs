@@ -188,7 +188,6 @@ async fn device_token_forbidden_on_browser_only_routes() {
         ),
         ("DELETE", format!("/api/v1/meetings/{room}"), None),
         ("POST", format!("/api/v1/meetings/{room}/end"), None),
-        ("POST", format!("/api/v1/meetings/{room}/leave"), None),
         ("GET", format!("/api/v1/meetings/{room}/participants"), None),
         ("GET", format!("/api/v1/meetings/{room}/waiting"), None),
         (
@@ -293,7 +292,7 @@ async fn cli_device_never_hosts() {
         &device.token(),
     );
     let resp = send(&state, leave.body(Body::empty()).unwrap()).await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         meeting(&pool, room).await.unwrap().state.as_deref(),
         Some("active")

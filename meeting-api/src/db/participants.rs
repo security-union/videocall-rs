@@ -298,6 +298,28 @@ pub async fn leave(
         .await
 }
 
+/// Leave the waiting room: mark the row left only while it is `waiting`, so a row admitted
+/// in the meantime is never touched.
+pub async fn leave_waiting(
+    pool: &DbPool,
+    meeting_id: i32,
+    user_id: &str,
+) -> Result<Option<ParticipantRow>, sqlx::Error> {
+    let query = format!(
+        r#"
+        UPDATE meeting_participants
+        SET status = 'left', left_at = {SQL_NOW}, updated_at = {SQL_NOW}
+        WHERE meeting_id = $1 AND user_id = $2 AND status = 'waiting'
+        RETURNING {PARTICIPANT_COLUMNS}
+        "#
+    );
+    sqlx::query_as::<_, ParticipantRow>(&query)
+        .bind(meeting_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+}
+
 /// Count admitted participants in a meeting.
 pub async fn count_admitted(pool: &DbPool, meeting_id: i32) -> Result<i64, sqlx::Error> {
     let row: (i64,) = sqlx::query_as(

@@ -273,22 +273,42 @@ fn fallback_display_name<'a>(via: AuthVia, user_id: &'a str, account_name: &'a s
 
 /// POST /api/v1/meetings/{meeting_id}/leave
 ///
-/// Browser session only: leaving as the creator ends the meeting, and the row is shared.
+/// From a browser: marks the user's row left, and ends the meeting when the creator leaves
+/// or nobody admitted remains.
+///
+/// From a CLI device: only a `waiting` row is marked left. An admitted row is shared with
+/// the user's browser sessions, so it is returned unchanged and the meeting goes on.
 pub async fn leave_meeting(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    caller: CliOrBrowserUser,
     Path(meeting_id): Path<String>,
 ) -> Result<Json<APIResponse<ParticipantStatusResponse>>, AppError> {
+    let user_id = caller.user_id.as_str();
     let meeting = db_meetings::get_by_room_id(&state.db, &meeting_id)
         .await?
         .ok_or_else(|| AppError::meeting_not_found(&meeting_id))?;
 
-    let row = db_participants::leave(&state.db, meeting.id, &user_id)
+    if caller.via == AuthVia::Cli {
+        // The UPDATE is conditional on `waiting`, so an admit racing this leave wins.
+        let row = match db_participants::leave_waiting(&state.db, meeting.id, user_id).await? {
+            Some(row) => {
+                nats_events::publish_waiting_room_updated(state.nats.as_ref(), &meeting_id).await;
+                row
+            }
+            None => db_participants::get_status(&state.db, meeting.id, user_id)
+                .await?
+                .filter(|row| row.status == "admitted")
+                .ok_or_else(AppError::not_in_meeting)?,
+        };
+        return Ok(Json(APIResponse::ok(row.into_participant_status(None))));
+    }
+
+    let row = db_participants::leave(&state.db, meeting.id, user_id)
         .await?
         .ok_or_else(AppError::not_in_meeting)?;
 
     // If host left or no admitted participants remain, end the meeting.
-    let is_host = meeting.creator_id.as_deref() == Some(user_id.as_str());
+    let is_host = meeting.creator_id.as_deref() == Some(user_id);
     if is_host {
         db_meetings::end_meeting(&state.db, meeting.id).await?;
     } else {
@@ -303,7 +323,7 @@ pub async fn leave_meeting(
 
 /// GET /api/v1/meetings/{meeting_id}/participants
 ///
-/// Only participants who are themselves in the meeting can list other participants.
+/// Only the creator and admitted participants can list participants.
 pub async fn get_participants(
     State(state): State<AppState>,
     AuthUser { user_id, .. }: AuthUser,
@@ -313,10 +333,12 @@ pub async fn get_participants(
         .await?
         .ok_or_else(|| AppError::meeting_not_found(&meeting_id))?;
 
-    // Verify the requester is actually a participant in this meeting.
-    db_participants::get_status(&state.db, meeting.id, &user_id)
-        .await?
-        .ok_or_else(AppError::not_in_meeting)?;
+    if meeting.creator_id.as_deref() != Some(user_id.as_str()) {
+        db_participants::get_status(&state.db, meeting.id, &user_id)
+            .await?
+            .filter(|row| row.status == "admitted")
+            .ok_or_else(AppError::not_in_meeting)?;
+    }
 
     let rows = db_participants::get_admitted(&state.db, meeting.id).await?;
     let participants: Vec<ParticipantStatusResponse> = rows

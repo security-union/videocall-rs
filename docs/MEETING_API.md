@@ -60,7 +60,7 @@ Pass the session JWT in the `Authorization` header:
 
 The session JWT is obtained after a successful OAuth login via `GET /login`. The OAuth callback issues the token, and all subsequent API calls must include it in the `Authorization: Bearer` header.
 
-`videocall-cli` authenticates with a **device JWT** instead (see [CLI Device Authentication](#cli-device-authentication)), sent as `Authorization: Bearer <device_jwt>`. It is accepted only on List Meetings, Create Meeting, Get Meeting Info, Join Meeting and Get My Status. Every other meeting endpoint returns **403** `BROWSER_SESSION_REQUIRED` for a device JWT.
+`videocall-cli` authenticates with a **device JWT** instead (see [CLI Device Authentication](#cli-device-authentication)), sent as `Authorization: Bearer <device_jwt>`. It is accepted only on List Meetings, Create Meeting, Get Meeting Info, Join Meeting, Get My Status and Leave Meeting. Every other meeting endpoint returns **403** `BROWSER_SESSION_REQUIRED` for a device JWT.
 
 > **Browser note**: The web UI (`dioxus-ui`) uses an `HttpOnly` session cookie that the browser sends automatically. This is an implementation detail of the browser client -- for API testing, CLI tools, mobile apps, and all documentation examples, always use the `Authorization: Bearer` header.
 
@@ -728,9 +728,13 @@ The client should use the `room_token` to connect to the Media Server immediatel
 
 ### Leave Meeting
 
-Leave a meeting. The meeting automatically ends when:
+Leave a meeting. From a browser session, the user's row is marked `left` and the meeting automatically ends when:
 - The host leaves, OR
 - All admitted participants have left
+
+From a CLI device JWT, leave never ends the meeting:
+- **Waiting:** the row is marked `left` and a `WAITING_ROOM_UPDATED` event goes out, so the host's waiting list updates.
+- **Admitted:** nothing changes. The row is shared with the user's browser sessions, and a terminal leaving must not remove them.
 
 ```
 POST /api/v1/meetings/{meeting_id}/leave
@@ -758,15 +762,14 @@ POST /api/v1/meetings/{meeting_id}/leave
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
-| 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT, or a revoked device |
 | 404 | `NOT_IN_MEETING` | Not a participant in this meeting |
 
 ---
 
 ### Get Participants
 
-Lists all admitted participants currently in the meeting.
+Lists all admitted participants currently in the meeting. Only the meeting's creator and admitted participants can call it. Someone waiting, rejected or gone gets `NOT_IN_MEETING`, the same as someone who never joined.
 
 ```
 GET /api/v1/meetings/{meeting_id}/participants
@@ -810,6 +813,7 @@ GET /api/v1/meetings/{meeting_id}/participants
 | 401 | `UNAUTHORIZED` | Invalid or missing session |
 | 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
 | 404 | `MEETING_NOT_FOUND` | Meeting does not exist |
+| 404 | `NOT_IN_MEETING` | The caller isn't the creator and isn't admitted |
 
 ---
 

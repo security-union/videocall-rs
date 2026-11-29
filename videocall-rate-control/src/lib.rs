@@ -22,6 +22,8 @@
 #![deny(missing_docs)]
 
 pub mod actuator;
+#[cfg(feature = "client")]
+pub mod client;
 pub mod publisher;
 pub mod signal;
 pub mod viewer;

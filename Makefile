@@ -201,6 +201,7 @@ check-backend: ensure-nix ## Backend integration tests against throwaway native 
 		cargo fmt --all --check && \
 		cargo test -p videocall-api -- --nocapture --test-threads=1 && \
 		cargo test -p meeting-api -- --nocapture --test-threads=1 && \
+		cargo test -p videocall-rate-control --features client && \
 		cargo test -p videocall-meeting-types && \
 		cargo test -p videocall-meeting-types --features device-crypto,room-token && \
 		cargo test -p videocall-meeting-client --features device-session && \

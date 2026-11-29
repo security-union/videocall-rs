@@ -9,6 +9,7 @@ on:
       - 'monitoring/**'
       - 'neteq/**'
       - 'videocall-client/**'
+      - 'videocall-rate-control/**'
       - 'meeting-api/**'
       - 'videocall-meeting-types/**'
       - 'videocall-meeting-client/**'

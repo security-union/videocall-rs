@@ -17,7 +17,9 @@
  */
 
 //! Glue between the client and the `videocall-rate-control` crate, which
-//! holds the algorithm. The viewer measures, the publisher decides:
+//! holds the algorithm. The glue itself lives in that crate's `client`
+//! module (shared with the native client) and is re-exported here. The
+//! viewer measures, the publisher decides:
 //!
 //! - [`viewer`]: every remote camera frame is fed to that stream's
 //!   estimator when its packet arrives; its capacity and backlog ride on the
@@ -28,9 +30,8 @@
 //!
 //! Screen share and audio are not driven by it.
 
-pub mod camera;
-pub(crate) mod viewer;
-pub(crate) mod wire;
+pub use videocall_rate_control::client::camera;
+pub(crate) use videocall_rate_control::client::{viewer, wire};
 
 pub use camera::{CameraRateController, CameraRateStats, FramePlan, RateLimit, ReportedCapacity};
 pub use videocall_rate_control::LimitSource;

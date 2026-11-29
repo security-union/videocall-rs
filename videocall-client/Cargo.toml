@@ -36,11 +36,12 @@ serde = { version = "1", features = ["derive"] }
 videocall-transport = { path = "../videocall-transport", version = "0.2.4" }
 prost = "0.11"
 videocall-codecs = { path = "../videocall-codecs", features = ["wasm"], version = "0.1.18" }
-neteq = { path = "../neteq", features = ["web"], version = "1.0.3", optional = true,  default-features = false }
+# RTP timeline and RED glue shared with native clients (`neteq::ingest`).
+neteq = { path = "../neteq", version = "1.0.3", default-features = false }
 serde-wasm-bindgen = "0.6.5"
 serde_bytes = "0.11"
 videocall-diagnostics = { path = "../videocall-diagnostics", version = "0.1.4" }
-videocall-rate-control = { path = "../videocall-rate-control", version = "0.1.0" }
+videocall-rate-control = { path = "../videocall-rate-control", version = "0.1.0", features = ["client"] }
 serde_json = { version = "1.0" }
 async-broadcast = "0.7.2"
 

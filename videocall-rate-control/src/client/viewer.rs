@@ -31,25 +31,25 @@
 
 use std::collections::HashMap;
 
-use videocall_rate_control::{FrameInfo, Report, ViewerConfig, ViewerEstimator};
+use crate::{FrameInfo, Report, ViewerConfig, ViewerEstimator};
 
-use crate::adaptive_quality_constants::DIAGNOSTICS_REPORT_INTERVAL_MS;
+use super::DIAGNOSTICS_REPORT_INTERVAL_MS;
 
 /// One received camera frame, as the packet describes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct VideoArrival {
+pub struct VideoArrival {
     /// `VideoMetadata.sequence`.
-    pub(crate) seq: u64,
+    pub seq: u64,
     /// `MediaPacket.timestamp`. For camera video this is the WebCodecs chunk
     /// timestamp, which is in microseconds.
-    pub(crate) timestamp_us: f64,
+    pub timestamp_us: f64,
     /// The encoded frame's payload size.
-    pub(crate) bytes: u32,
+    pub bytes: u32,
 }
 
 impl VideoArrival {
     /// What the estimator wants: the timestamp in ms, plus the arrival.
-    pub(crate) fn frame_info(&self, arrival_ms: f64) -> FrameInfo {
+    pub fn frame_info(&self, arrival_ms: f64) -> FrameInfo {
         FrameInfo {
             seq: self.seq,
             timestamp_ms: self.timestamp_us / 1000.0,
@@ -62,7 +62,7 @@ impl VideoArrival {
 /// Estimators for every remote camera stream we receive, keyed by the
 /// stream owner's session id (the same key the diagnostics report uses).
 #[derive(Debug, Default)]
-pub(crate) struct ReceivedVideo {
+pub struct ReceivedVideo {
     streams: HashMap<String, ViewerEstimator>,
 }
 
@@ -71,7 +71,7 @@ impl ReceivedVideo {
     /// Returns a report to send at once when a backlog just started, with
     /// or without a ceiling (before a busy period is measured the onset has
     /// none, and the publisher drains on its backlog).
-    pub(crate) fn on_frame(
+    pub fn on_frame(
         &mut self,
         peer: &str,
         arrival: VideoArrival,
@@ -95,12 +95,12 @@ impl ReceivedVideo {
     /// camera, frames held behind a gap), or no camera from that peer. The
     /// publisher then ages the report it has. A report may carry no
     /// capacity (the path never queued); it is sent all the same.
-    pub(crate) fn report(&mut self, peer: &str, now_ms: f64) -> Option<Report> {
+    pub fn report(&mut self, peer: &str, now_ms: f64) -> Option<Report> {
         self.streams.get_mut(peer)?.report(now_ms)
     }
 
     /// The peer left: forget its stream.
-    pub(crate) fn remove(&mut self, peer: &str) {
+    pub fn remove(&mut self, peer: &str) {
         self.streams.remove(peer);
     }
 

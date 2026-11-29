@@ -69,10 +69,47 @@ pub type MeetingHostCtx = Signal<MeetingHost>;
 
 const STORAGE_KEY: &str = "vc_display_name";
 
+/// The saved name, normalized, if it passes the shared display-name rule.
+///
+/// A saved name that fails the rule (written by a build with an older rule)
+/// is removed from `localStorage` here, so every reader (auto-join, waiting
+/// room, home page) sees "no saved name" and the name prompt appears.
 pub fn load_display_name_from_storage() -> Option<String> {
-    web_sys::window()
+    let raw = web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
-        .and_then(|storage| storage.get_item(STORAGE_KEY).ok().flatten())
+        .and_then(|storage| storage.get_item(STORAGE_KEY).ok().flatten());
+    let valid = valid_saved_name(raw.as_deref());
+    if raw.is_some() && valid.is_none() {
+        clear_display_name_from_storage();
+    }
+    valid
+}
+
+/// The normalized name when `saved` passes `validate_display_name`.
+pub fn valid_saved_name(saved: Option<&str>) -> Option<String> {
+    saved.and_then(|name| validate_display_name(name).ok())
+}
+
+/// Why the server refused the display name on join.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NameRefusal {
+    /// The name breaks the display-name rule (`INVALID_DISPLAY_NAME`).
+    /// It fails everywhere, so the saved copy should be dropped.
+    Invalid(String),
+    /// The name looks like the host's (`DISPLAY_NAME_LOOKALIKE`). It is
+    /// refused in this meeting only, so the saved copy stays.
+    LooksLikeHost(String),
+}
+
+/// The server's display-name refusal carried by `error`, with its message,
+/// or `None` when the join failed for another reason.
+pub fn name_refusal(error: &videocall_meeting_client::ApiError) -> Option<NameRefusal> {
+    let api_error = error.api_error()?;
+    match api_error.code.as_str() {
+        "INVALID_DISPLAY_NAME" => Some(NameRefusal::Invalid(api_error.message)),
+        "DISPLAY_NAME_LOOKALIKE" => Some(NameRefusal::LooksLikeHost(api_error.message)),
+        _ => None,
+    }
 }
 
 pub fn save_display_name_to_storage(display_name: &str) {
@@ -158,4 +195,5 @@ pub fn migrate_legacy_storage() {
 
 pub use videocall_types::validation::{
     email_to_display_name, is_valid_meeting_id, validate_display_name, DISPLAY_NAME_MAX_LEN,
+    DISPLAY_NAME_MAX_SCALARS,
 };

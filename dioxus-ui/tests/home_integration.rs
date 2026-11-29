@@ -278,10 +278,15 @@ async fn home_rejects_invalid_display_name() {
 
     yield_now().await;
 
-    let text = mount.text_content().unwrap_or_default();
+    // The message names the refused character by code point.
+    let error = mount
+        .query_selector(".field-error")
+        .unwrap()
+        .and_then(|el| el.text_content())
+        .unwrap_or_default();
     assert!(
-        text.contains("Invalid character"),
-        "Expected invalid character error, got page text: {text}"
+        error.contains("U+0026"),
+        "Expected an error naming U+0026, got: {error:?}"
     );
 
     cleanup(&mount);
@@ -462,14 +467,13 @@ async fn home_accepts_display_name_with_special_characters() {
     yield_now().await;
 
     // No error should be shown -- the name is valid.
-    let text = mount.text_content().unwrap_or_default();
-    assert!(
-        !text.contains("Invalid character"),
-        "Should not show invalid character error for apostrophes and hyphens, got: {text}"
-    );
-    assert!(
-        !text.contains("Name cannot be empty"),
-        "Should not show empty name error, got: {text}"
+    let error = mount
+        .query_selector(".field-error")
+        .unwrap()
+        .and_then(|el| el.text_content());
+    assert_eq!(
+        error, None,
+        "Should not show an error for apostrophes and hyphens"
     );
 
     cleanup(&mount);

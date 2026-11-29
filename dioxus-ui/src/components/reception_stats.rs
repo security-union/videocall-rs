@@ -352,7 +352,7 @@ pub fn ReceptionStatsSection(
                                     "data-testid": "reception-stats-row",
                                     "data-peer": "{peer_id}",
                                     "data-media-type": "{media}",
-                                    span { class: "reception-stats-cell reception-stats-peer", role: "cell", title: "{name}", "{name}" }
+                                    span { class: "reception-stats-cell reception-stats-peer", role: "cell", dir: "auto", title: "{name}", "{name}" }
                                     span { class: "reception-stats-cell", role: "cell", "{media}" }
                                     span { class: "reception-stats-cell", role: "cell", "data-testid": "reception-stats-fps", "{fps}" }
                                     span { class: "reception-stats-cell", role: "cell", "data-testid": "reception-stats-bitrate", "{bitrate}" }

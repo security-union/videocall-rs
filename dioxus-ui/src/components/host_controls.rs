@@ -236,7 +236,7 @@ pub fn HostControls(
                                     div { class: "participant-info list-row-label",
                                         if let Some(name) = display_name.clone() {
                                             if !name.trim().is_empty() {
-                                                div { class: "participant-name", "{name}" }
+                                                div { class: "participant-name", dir: "auto", "{name}" }
                                                 div { class: "participant-email list-row-subtitle", "{uid_for_view}" }
                                             } else {
                                                 div { class: "participant-name", "{uid_for_view}" }

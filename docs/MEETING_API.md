@@ -465,6 +465,8 @@ POST /api/v1/meetings/{meeting_id}/join
 
 > **Rust type**: `APIResponse<ParticipantStatusResponse>`
 
+**Display names.** The server checks `display_name` with the same rule the clients use (`videocall_types::validation::parse_display_name`) and stores and signs the normalised form. Names can be in any script: "José", "李明", "Олена", "محمد" and "नेहा" all work. A name may hold letters, combining accents, digits, spaces and the punctuation `' ’ - ‐ . _ · ・ ׳ ״ ֊`, up to 50 characters. Spaces are trimmed and collapsed, and fullwidth or styled letters are folded to plain ones, so "Ａｌｉｃｅ" is stored as "Alice". Emoji, symbols, other punctuation such as `( ) @ :`, invisible and text-direction control characters, and words that mix scripts (a Cyrillic "А" inside "Alice") are refused with `INVALID_DISPLAY_NAME`; the message names each refused character as `U+XXXX`. Someone who is not the meeting's creator also can't take a name that looks like the host's ("ALICE" or "A1ice" when the host is "Alice"); that answers `DISPLAY_NAME_LOOKALIKE`, and the name stays usable in other meetings. Without a `display_name`, the token carries a name derived from the account, cleaned by the same rule.
+
 The `room_token` is only present when `status` is `"admitted"`. Attendees receive push notifications via their media server connection (using the `observer_token`) when their status changes. The `observer_token` allows waiting participants to connect to the media server in observer mode to receive these notifications.
 
 > **Note:** When the meeting exists but the host hasn't joined yet, a `waiting_for_meeting` status is returned instead of an error. The client can use the `observer_token` to listen for a `MEETING_ACTIVATED` push notification.
@@ -474,6 +476,8 @@ The `room_token` is only present when `status` is `"admitted"`. Attendees receiv
 | Status | Code | Description |
 |--------|------|-------------|
 | 400 | `INVALID_MEETING_ID` | Browser join would create a meeting whose id isn't letters, digits, `-` and `_` (at most 255). Existing meetings join whatever their id. |
+| 400 | `INVALID_DISPLAY_NAME` | `display_name` breaks the name rule above; `message` says why |
+| 400 | `DISPLAY_NAME_LOOKALIKE` | `display_name` looks like the host's name and the caller is not the creator |
 | 401 | `UNAUTHORIZED` | Invalid or missing session |
 
 > **Note:** If the meeting doesn't exist, it is created automatically with the joining user as the host.

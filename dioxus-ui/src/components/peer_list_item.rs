@@ -58,7 +58,7 @@ pub fn PeerListItem(
                 Icon { glyph: &icons::AVATAR, size: "40px", "aria-hidden": "true" }
             }
             div { class: "peer_item_text list-row-label",
-                span { class: "peer_item_name", "{name}" }
+                span { class: "peer_item_name", dir: "auto", "{name}" }
                 if let Some(label) = indicator {
                     span { class: "badge", "{label}" }
                 }

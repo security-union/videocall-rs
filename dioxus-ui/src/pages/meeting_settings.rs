@@ -274,7 +274,7 @@ pub fn MeetingSettingsPage(id: String) -> Element {
                 if let Some(host) = &info.host_display_name {
                     ListRow {
                         ListRowLabel { "Host" }
-                        ListRowValue { "{host}" }
+                        ListRowValue { dir: "auto", "{host}" }
                     }
                 }
             }

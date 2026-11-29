@@ -24,7 +24,7 @@ use crate::constants::oauth_enabled;
 use crate::context::{
     clear_display_name_from_storage, email_to_display_name, is_valid_meeting_id,
     load_display_name_from_storage, save_display_name_to_storage, validate_display_name,
-    DisplayNameCtx, DISPLAY_NAME_MAX_LEN,
+    DisplayNameCtx, DISPLAY_NAME_MAX_LEN, DISPLAY_NAME_MAX_SCALARS,
 };
 use crate::routing::Route;
 use dioxus::prelude::*;
@@ -36,6 +36,12 @@ use videocall_theme::{
 use wasm_bindgen::JsCast;
 use web_sys::HtmlInputElement;
 use web_time::SystemTime;
+
+/// `maxlength` of the name field. The browser counts UTF-16 code units; a
+/// valid name in normalized form has at most `DISPLAY_NAME_MAX_SCALARS` code
+/// points of one or two units each, so the field holds any of them. The
+/// validator enforces the real limit.
+const NAME_INPUT_MAX_UTF16_UNITS: i64 = (DISPLAY_NAME_MAX_SCALARS * 2) as i64;
 
 fn generate_meeting_id() -> String {
     let millis = SystemTime::now()
@@ -250,7 +256,7 @@ pub fn Home() -> Element {
                             // Quoted: `autofocus` is both a global and an
                             // input attribute, so the bare name is ambiguous.
                             "autofocus": crate::platform::autofocus_allowed(),
-                            maxlength: DISPLAY_NAME_MAX_LEN as i64,
+                            maxlength: NAME_INPUT_MAX_UTF16_UNITS,
                             value: "{username_value}",
                             invalid: username_error().is_some(),
                             oninput: move |e: Event<FormData>| {
@@ -258,7 +264,9 @@ pub fn Home() -> Element {
                                 username_error.set(None);
                             },
                         }
-                        p { class: "field-hint", "Allowed: letters, numbers, spaces, hyphens, underscores, apostrophes" }
+                        p { class: "field-hint",
+                            "Letters in any language, numbers, spaces, and . - ' _ are allowed, up to {DISPLAY_NAME_MAX_LEN} characters."
+                        }
                         if let Some(err) = username_error() {
                             p { class: "field-error", role: "alert", "{err}" }
                         }

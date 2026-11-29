@@ -174,8 +174,8 @@ pub fn generate_for_peer(
     // ---- Split-layout: screen-share left panel --------------------------------
     if decision == TileDecision::RenderScreenShare {
         let ss_canvas_crop = format!("screen-share-{}", key);
-        let ss_name = format!("{}-screen", peer_display_name);
-        let ss_name_title = ss_name.clone();
+        let ss_display_name = peer_display_name.clone();
+        let ss_name_title = format!("{peer_user_id}-screen");
         return rsx! {
             div {
                 class: "split-screen-tile",
@@ -186,7 +186,10 @@ pub fn generate_for_peer(
                         class: "floating-name",
                         title: "{ss_name_title}",
                         dir: "auto",
-                        span { class: "floating-name-text", "{ss_name}" }
+                        span { class: "floating-name-text",
+                            span { dir: "auto", "{ss_display_name}" }
+                            "-screen"
+                        }
                     }
                     button {
                         onclick: move |_| toggle_canvas_crop(&ss_canvas_crop),
@@ -244,7 +247,7 @@ pub fn generate_for_peer(
                         class: "floating-name",
                         title: "{title_vo}",
                         dir: "auto",
-                        span { class: "floating-name-text", "{peer_display_name_vo}" }
+                        span { class: "floating-name-text", dir: "auto", "{peer_display_name_vo}" }
                         if is_host {
                             CrownIcon {}
                         }
@@ -311,7 +314,7 @@ pub fn generate_for_peer(
                         class: "floating-name",
                         title: "{title}",
                         dir: "auto",
-                        span { class: "floating-name-text", "{peer_display_name_fb}" }
+                        span { class: "floating-name-text", dir: "auto", "{peer_display_name_fb}" }
                         if is_host {
                             CrownIcon {}
                         }
@@ -356,7 +359,8 @@ pub fn generate_for_peer(
     let ss_div_mobile = (*screen_share_div_id).clone();
     let ss_div_pin = (*screen_share_div_id).clone();
     let ss_canvas_crop = format!("screen-share-{}", key);
-    let ss_name = format!("{}-screen", peer_display_name);
+    let ss_display_name = peer_display_name.clone();
+    let ss_name_title = format!("{peer_user_id}-screen");
 
     let pv_div_mobile = (*peer_video_div_id).clone();
     let pv_div_pin = (*peer_video_div_id).clone();
@@ -385,9 +389,12 @@ pub fn generate_for_peer(
                     ScreenCanvas { peer_id: key.clone() }
                     h4 {
                         class: "floating-name",
-                        title: "{ss_name}",
+                        title: "{ss_name_title}",
                         dir: "auto",
-                        span { class: "floating-name-text", "{ss_name}" }
+                        span { class: "floating-name-text",
+                            span { dir: "auto", "{ss_display_name}" }
+                            "-screen"
+                        }
                     }
                     button {
                         onclick: move |_| toggle_canvas_crop(&ss_canvas_crop),
@@ -437,7 +444,7 @@ pub fn generate_for_peer(
                             class: "floating-name",
                             title: "{title_grid}",
                             dir: "auto",
-                            span { class: "floating-name-text", "{peer_display_name_grid}" }
+                            span { class: "floating-name-text", dir: "auto", "{peer_display_name_grid}" }
                             if is_host {
                                 CrownIcon {}
                             }

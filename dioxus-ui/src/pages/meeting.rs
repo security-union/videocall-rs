@@ -17,8 +17,8 @@ use crate::constants::{
     actix_websocket_base, e2ee_enabled, oauth_enabled, webtransport_enabled, webtransport_host_base,
 };
 use crate::context::{
-    get_or_create_local_user_id, load_display_name_from_storage, save_display_name_to_storage,
-    validate_display_name, DisplayNameCtx,
+    clear_display_name_from_storage, get_or_create_local_user_id, load_display_name_from_storage,
+    name_refusal, save_display_name_to_storage, validate_display_name, DisplayNameCtx, NameRefusal,
 };
 use crate::meeting_api::{join_meeting, JoinError, JoinMeetingResponse};
 use dioxus::prelude::*;
@@ -77,6 +77,34 @@ pub fn MeetingPage(id: String) -> Element {
         load_display_name_from_storage().unwrap_or_default()
     };
     let mut input_value_state = use_signal(|| initial_username);
+    // Shown above the name prompt: why the last name was not accepted.
+    let mut name_notice = use_signal(|| None::<String>);
+    // Set once the auto-join has fired for the current name; cleared when the
+    // server refuses the name, so the next name submitted joins again.
+    let mut auto_join_attempted = use_signal(|| false);
+
+    // The server refused the name: show the name prompt with its message and
+    // the refused name left in the field to edit.
+    let mut on_name_refused = move |refusal: NameRefusal| {
+        let notice = match refusal {
+            NameRefusal::Invalid(message) => {
+                // The name fails everywhere: drop it from storage.
+                clear_display_name_from_storage();
+                message
+            }
+            // Valid in other meetings: keep it saved.
+            NameRefusal::LooksLikeHost(message) => message,
+        };
+        observer_token_signal.set(None);
+        name_notice.set(Some(if notice.trim().is_empty() {
+            "That name was not accepted. Please choose another.".to_string()
+        } else {
+            notice
+        }));
+        auto_join_attempted.set(false);
+        meeting_status.set(MeetingStatus::NotJoined);
+        (display_name_ctx.0).set(None);
+    };
 
     // Auth check effect
     use_effect(move || {
@@ -264,9 +292,12 @@ pub fn MeetingPage(id: String) -> Element {
                                         ))),
                                     }
                                 }
-                                Err(e) => {
-                                    meeting_status.set(MeetingStatus::Error(e.to_string()));
-                                }
+                                Err(e) => match name_refusal(&e) {
+                                    Some(refusal) => on_name_refused(refusal),
+                                    None => {
+                                        meeting_status.set(MeetingStatus::Error(e.to_string()));
+                                    }
+                                },
                             }
                         });
                     }
@@ -400,10 +431,13 @@ pub fn MeetingPage(id: String) -> Element {
                             observer_token: String::new(),
                         });
                     }
-                    Err(e) => {
-                        observer_token_signal.set(None);
-                        meeting_status.set(MeetingStatus::Error(e.to_string()));
-                    }
+                    Err(e) => match name_refusal(&e) {
+                        Some(refusal) => on_name_refused(refusal),
+                        None => {
+                            observer_token_signal.set(None);
+                            meeting_status.set(MeetingStatus::Error(e.to_string()));
+                        }
+                    },
                 }
             });
         }
@@ -452,7 +486,6 @@ pub fn MeetingPage(id: String) -> Element {
     // have to interact with a redundant form.
     {
         let mut on_join = on_join_meeting.clone();
-        let mut auto_join_attempted = use_signal(|| false);
         use_effect(move || {
             let has_username = (display_name_ctx.0)().is_some();
             let is_not_joined = matches!(meeting_status(), MeetingStatus::NotJoined);
@@ -572,7 +605,7 @@ pub fn MeetingPage(id: String) -> Element {
                             Spinner { large: true, label: None }
                             p { class: "text-body",
                                 "Joining as "
-                                strong { "{display_name}" }
+                                strong { dir: "auto", "{display_name}" }
                                 "..."
                             }
                         }
@@ -591,19 +624,26 @@ pub fn MeetingPage(id: String) -> Element {
                                 p { class: "text-subheadline text-secondary",
                                     "Choose a name to join the meeting"
                                 }
+                                if let Some(notice) = name_notice() {
+                                    p { class: "field-error",
+                                        role: "alert",
+                                        "data-testid": "display-name-notice",
+                                        "{notice}"
+                                    }
+                                }
                                 form { class: "field prejoin-form",
                                     onsubmit: move |e| {
                                         e.prevent_default();
                                         let raw = input_value_state();
                                         match validate_display_name(&raw) {
                                             Ok(valid_name) => {
+                                                name_notice.set(None);
                                                 save_display_name_to_storage(&valid_name);
+                                                input_value_state.set(valid_name.clone());
                                                 (display_name_ctx.0).set(Some(valid_name));
                                             }
                                             Err(msg) => {
-                                                if let Some(w) = web_sys::window() {
-                                                    let _ = w.alert_with_message(&msg);
-                                                }
+                                                name_notice.set(Some(msg));
                                             }
                                         }
                                     },
@@ -640,7 +680,7 @@ pub fn MeetingPage(id: String) -> Element {
                                 Spinner { large: true, label: None }
                                 p { class: "text-body",
                                     "Joining as "
-                                    strong { "{display_name}" }
+                                    strong { dir: "auto", "{display_name}" }
                                     "..."
                                 }
                             }

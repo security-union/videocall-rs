@@ -183,6 +183,21 @@ impl FrameBuffer {
         }
     }
 
+    /// Bytes [`FrameBuffer::new`] allocates for a `crop_width` x
+    /// `crop_height` frame, borders included: what a decoder checks against
+    /// its memory limit before allocating.
+    pub fn bytes_for(crop_width: u32, crop_height: u32) -> usize {
+        let y_w = align_up(crop_width, 64) as usize;
+        let y_h = align_up(crop_height, 64) as usize;
+        let plane = |w: usize, h: usize| (w + 2 * BORDER) * (h + 2 * BORDER);
+        plane(y_w, y_h) + 2 * plane(y_w / 2, y_h / 2)
+    }
+
+    /// Bytes this buffer's planes hold.
+    pub fn allocated_bytes(&self) -> usize {
+        self.y.data.len() + self.u.data.len() + self.v.data.len()
+    }
+
     /// Luma plane: `(data, origin_offset, stride, active_width, active_height)`.
     pub fn y(&self) -> (&[u8], usize, usize, usize, usize) {
         (
@@ -274,6 +289,30 @@ impl FrameBuffer {
         copy_col_band(&mut self.y, &src.y, s * 8, e * 8);
         copy_col_band(&mut self.u, &src.u, s * 4, e * 4);
         copy_col_band(&mut self.v, &src.v, s * 4, e * 4);
+    }
+
+    /// All three planes mutably at once, each as `(data, origin, stride)`.
+    pub fn planes_mut(&mut self) -> [(&mut [u8], usize, usize); 3] {
+        [
+            (&mut self.y.data, self.y.origin, self.y.stride),
+            (&mut self.u.data, self.u.origin, self.u.stride),
+            (&mut self.v.data, self.v.origin, self.v.stride),
+        ]
+    }
+
+    /// Like [`FrameBuffer::export_i420`], but writes into `out` (cleared
+    /// first) so a caller can reuse one allocation across frames.
+    pub fn export_i420_into(&self, out: &mut Vec<u8>) {
+        let (yw, yh) = (self.crop_width as usize, self.crop_height as usize);
+        let (cw, ch) = (
+            (self.crop_width.div_ceil(2)) as usize,
+            (self.crop_height.div_ceil(2)) as usize,
+        );
+        out.clear();
+        out.reserve(yw * yh + 2 * cw * ch);
+        export_plane(&self.y, yw, yh, out);
+        export_plane(&self.u, cw, ch, out);
+        export_plane(&self.v, cw, ch, out);
     }
 
     /// Export the active region back to a tight-packed I420 buffer at the

@@ -22,6 +22,7 @@
 //! Much of this module is consumed only by later encoder milestones; the
 //! `allow(dead_code)` markers below keep the crate warning-free until then.
 
+#![deny(unsafe_code)]
 #![allow(dead_code)] // consumed in later milestones
 
 pub mod bit_buffer;

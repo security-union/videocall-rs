@@ -2,7 +2,7 @@
 name = "videocall-codecs"
 version = "0.1.18"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 readme = "README.md"
 homepage = "https://github.com/security-union/videocall-rs"
 repository = "https://github.com/security-union/videocall-rs"
@@ -19,6 +19,8 @@ include = [
     "benches/**/*",
     "uniffi-bindgen.rs",
     "build_ios.sh",
+    "LICENSE-libvpx",
+    "PATENTS-libvpx",
 ]
 
 [lib]
@@ -126,6 +128,22 @@ required-features = ["test-utils"]
 
 [[test]]
 name = "oracle_vp9"
+required-features = ["libvpx", "test-utils"]
+
+[[test]]
+name = "oracle_vp9_decode"
+required-features = ["libvpx", "test-utils"]
+
+[[test]]
+name = "vp9_decode_fuzz"
+required-features = ["test-utils"]
+
+[[test]]
+name = "vp9_decode_limits"
+required-features = ["test-utils"]
+
+[[test]]
+name = "decode_perf"
 required-features = ["libvpx", "test-utils"]
 
 [[test]]

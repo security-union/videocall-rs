@@ -41,6 +41,8 @@ pub struct Vp9Encoder {
     cfg: vpx_codec_enc_cfg_t,
     pub width: u32,
     pub height: u32,
+    /// The next frame goes in with `VPX_EFLAG_FORCE_KF`.
+    force_kf: bool,
 }
 
 // These are necessary because the context contains raw pointers.
@@ -94,14 +96,38 @@ impl Vp9Encoder {
                 cfg,
                 width,
                 height,
+                force_kf: false,
             })
         }
     }
 
+    /// Makes the next frame given to `encode` a keyframe (a peer lost
+    /// the stream). With `lag_in_frames` it comes out one call later.
+    pub fn force_keyframe(&mut self) {
+        self.force_kf = true;
+    }
+
+    /// The flags for the frame going in now; clears a pending force.
+    fn take_flags(&mut self) -> vpx_enc_frame_flags_t {
+        if std::mem::take(&mut self.force_kf) {
+            VPX_EFLAG_FORCE_KF as vpx_enc_frame_flags_t
+        } else {
+            0
+        }
+    }
+
     pub fn encode(&mut self, frame_count: i64, yuv_data: Option<&[u8]>) -> Result<Frames<'_>> {
+        // Only a frame going in can be the keyframe: a flush keeps a force.
+        let flags = if yuv_data.is_some() {
+            self.take_flags()
+        } else {
+            0
+        };
         unsafe {
+            // Lives until `vpx_codec_encode` returns (the pointer below
+            // must not outlive it).
+            let mut image: vpx_image_t = MaybeUninit::zeroed().assume_init();
             let image_ptr = if let Some(data) = yuv_data {
-                let mut image: vpx_image_t = MaybeUninit::zeroed().assume_init();
                 vpx_img_wrap(
                     &mut image,
                     vpx_img_fmt::VPX_IMG_FMT_I420,
@@ -121,7 +147,7 @@ impl Vp9Encoder {
                 image_ptr,
                 frame_count, // pts
                 1,           // duration
-                0,
+                flags,
                 VPX_DL_REALTIME as u64,
             );
             if ret != VPX_CODEC_OK {
@@ -256,6 +282,7 @@ impl Encodable for Vp9Encoder {
                 cfg,
                 width: config.width,
                 height: config.height,
+                force_kf: false,
             })
         }
     }
@@ -273,6 +300,7 @@ impl Encodable for Vp9Encoder {
     }
 
     fn encode(&mut self, pts: i64, i420: &[u8]) -> Result<Option<EncodedFrame>> {
+        let flags = self.take_flags();
         unsafe {
             let mut image: vpx_image_t = MaybeUninit::zeroed().assume_init();
             vpx_img_wrap(
@@ -284,7 +312,8 @@ impl Encodable for Vp9Encoder {
                 i420.as_ptr() as *mut u8,
             );
 
-            let ret = vpx_codec_encode(&mut self.ctx, &image, pts, 1, 0, VPX_DL_REALTIME as u64);
+            let ret =
+                vpx_codec_encode(&mut self.ctx, &image, pts, 1, flags, VPX_DL_REALTIME as u64);
             if ret != VPX_CODEC_OK {
                 let err_msg = c_str_to_rust_str(vpx_codec_error(&mut self.ctx as *mut _));
                 anyhow::bail!("Failed to encode frame: {err_msg}");
@@ -308,5 +337,82 @@ impl Encodable for Vp9Encoder {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::{Encodable, EncoderConfig};
+
+    /// A forced keyframe comes out of libvpx within the next two outputs,
+    /// given the one-frame lag.
+    #[test]
+    fn force_keyframe_makes_a_keyframe() {
+        let (width, height) = (64u32, 48u32);
+        let mut encoder = <Vp9Encoder as Encodable>::new(EncoderConfig {
+            width,
+            height,
+            framerate: 30,
+            bitrate_kbps: 200,
+            keyframe_interval: 1000,
+            min_quantizer: 4,
+            max_quantizer: 56,
+            cpu_used: 8,
+        })
+        .expect("encoder");
+        let size = (width * height * 3 / 2) as usize;
+        let mut keys = Vec::new();
+        for pts in 0..30i64 {
+            if pts == 20 {
+                encoder.force_keyframe();
+            }
+            let frame: Vec<u8> = (0..size)
+                .map(|i| ((i as i64 + pts * 7) % 251) as u8)
+                .collect();
+            if let Some(out) = Encodable::encode(&mut encoder, pts, &frame).expect("encode") {
+                if out.is_keyframe {
+                    keys.push(out.pts);
+                }
+            }
+        }
+        assert_eq!(keys.first(), Some(&0), "the first frame");
+        assert!(
+            keys.iter().any(|pts| (20..=21).contains(pts)),
+            "forced keyframe at 20: {keys:?}"
+        );
+    }
+
+    /// A flush (no image) between a force and the next frame keeps the
+    /// force: only a frame going in can become the keyframe.
+    #[test]
+    fn a_flush_keeps_a_pending_keyframe_force() {
+        let (width, height) = (64u32, 48u32);
+        let mut encoder = <Vp9Encoder as Encodable>::new(EncoderConfig {
+            width,
+            height,
+            framerate: 30,
+            bitrate_kbps: 200,
+            keyframe_interval: 1000,
+            min_quantizer: 4,
+            max_quantizer: 56,
+            cpu_used: 8,
+        })
+        .expect("encoder");
+        let frame = vec![128u8; (width * height * 3 / 2) as usize];
+        for pts in 0..3i64 {
+            Vp9Encoder::encode(&mut encoder, pts, Some(&frame))
+                .expect("encode")
+                .for_each(drop);
+        }
+        encoder.force_keyframe();
+        Vp9Encoder::encode(&mut encoder, 3, None)
+            .expect("flush")
+            .for_each(drop);
+        assert!(encoder.force_kf, "the flush kept the force");
+        Vp9Encoder::encode(&mut encoder, 3, Some(&frame))
+            .expect("encode")
+            .for_each(drop);
+        assert!(!encoder.force_kf, "the next frame took it");
     }
 }

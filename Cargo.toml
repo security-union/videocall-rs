@@ -51,3 +51,9 @@ opt-level = 3
 
 [profile.test.package.correcto-core]
 opt-level = 3
+
+# videocall-codecs' VP9 oracle and fuzz tests decode whole streams; at
+# opt-level 0 the oracle suite alone takes two minutes. Debug assertions and
+# overflow checks stay on (test profile default).
+[profile.test.package.videocall-codecs]
+opt-level = 3

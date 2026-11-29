@@ -37,22 +37,25 @@ between the "tile-parallel" and "SIMD" columns.
 
 _Reproduce:_ `cargo bench -p videocall-codecs --features "libvpx test-utils" --bench vp9_encode`
 
-## Decode (M0 — keyframe, pure-Rust vs libvpx)
+## Decode: pure Rust vs libvpx
 
-Median decode time per frame, same conditions (keyframes from this crate's
-encoder, decoded by our pure-Rust `dec::decode_keyframe` vs libvpx):
+The pure-Rust decoder is about 2.5x to 3x slower than C libvpx. It is still far
+faster than real time at every size below.
 
-| Resolution | libvpx decode | pure-Rust decode | vs libvpx |
+Milliseconds per frame, single-threaded, release build, Apple-silicon Mac,
+realtime streams. Measured with `tests/decode_perf.rs`.
+
+| Resolution | libvpx | Rust | Rust / libvpx |
 |---|---|---|---|
-| 640×480  | 0.157 ms | 0.200 ms | 1.27× |
-| 1280×720 | 0.453 ms | 0.571 ms | 1.26× |
+| 640x360   | 0.48 ms | 1.21 ms  | 2.5x |
+| 1280x720  | 1.57 ms | 4.61 ms  | 2.9x |
+| 1920x1080 | 3.31 ms | 10.00 ms | 3.0x |
 
-The decoder is ~165× faster than real-time @640×480 and all-scalar. Note the gap
-to libvpx (~1.27×) is **much smaller than the encoder's** (~2×): decode has no
-motion search and gains less from SIMD. Decode is currently profile-0 keyframe
-only (M0); SIMD in the detokenize/idct hot paths is a later optimization.
+The decoder is all scalar. The gap to libvpx is its hand-written SIMD.
+Output matches libvpx byte for byte on every shown frame in the oracle tests, so
+speed is the only difference.
 
-_Reproduce:_ `cargo bench -p videocall-codecs --features "libvpx test-utils" --bench vp9_decode`
+_Reproduce:_ `cargo test --release -p videocall-codecs --features libvpx,test-utils --test decode_perf -- --ignored --nocapture`
 
 ---
 
@@ -89,7 +92,7 @@ about closing the remaining gap to libvpx and enabling new consumers.
 ### Quality (deferred, per the original scope: correctness + realtime first)
 7. Sub-pel motion comp (convolve8), loop filter, V/H/TM intra modes, ADST.
 
-### iOS / Swift (UniFFI) — the encoder is ready; the DECODER is the blocker
+### iOS / Swift (UniFFI): encoder and decoder are both pure Rust
 The repo already ships an iOS pattern in `videocall-sdk` (`src/videocall.udl` +
 `build_ios.sh` → xcframework). Reuse it:
 
@@ -102,11 +105,6 @@ The repo already ships an iOS pattern in `videocall-sdk` (`src/videocall.udl` +
    Mirror `videocall-sdk`: `.udl` or `#[uniffi::export]` surface (encoder handle
    + `encode(pts, bytes) -> Option<bytes>`), `crate-type = ["staticlib"]`,
    `build_ios.sh` → xcframework + Swift bindings.
-9. **Pure-Rust VP9 DECODER — DOES NOT EXIST.** `decoder/native.rs` is C libvpx
-   (`vpx_sys`); `decoder/wasm.rs` is browser WebCodecs. Neither is a pure-Rust
-   decoder, and iOS has no reliable system VP9 decoder (VideoToolbox VP9 HW
-   decode is absent on most iPhones). So a pure-Rust encode+decode iOS story
-   needs a **new pure-Rust VP9 decoder** — a substantial project on the order of
-   the encoder (bitstream parse + inverse transforms + intra/inter recon + loop
-   filter). Until then, iOS decode means shipping C libvpx (works on iOS, but
-   reintroduces the C dependency) or a non-VP9 codec.
+9. **Pure-Rust VP9 DECODER.** `vp9::dec` decodes all of Profile 0
+   (8-bit 4:2:0) in pure Rust, so an iOS build needs no C libvpx for decode
+   either. Wrap it in the same UniFFI crate as the encoder. VP8 is not decoded.

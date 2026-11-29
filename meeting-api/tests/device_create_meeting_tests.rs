@@ -11,7 +11,7 @@
  * at your option.
  */
 
-//! A CLI device creates, lists and starts meetings, and never hosts one.
+//! A CLI device creates, lists and starts meetings, and hosts its user's own meetings.
 
 mod test_helpers;
 
@@ -85,7 +85,6 @@ async fn device_create() {
     for body in [
         json!({ "meeting_id": refused, "password": "" }),
         json!({ "meeting_id": refused, "attendees": ["a@b.c"] }),
-        json!({ "meeting_id": refused, "waiting_room_enabled": false }),
     ] {
         let (status, result) = call(&state, create(), body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {result}");
@@ -93,9 +92,16 @@ async fn device_create() {
         assert!(meeting(&pool, &refused).await.is_none(), "{body}");
     }
 
-    // The cap counts open meetings; the one created above is the 25th.
+    // The waiting room may be turned off, as PATCH allows anyway; it defaults to on.
+    let open = format!("{prefix}-open");
+    let body = json!({ "meeting_id": open, "waiting_room_enabled": false });
+    let (status, result) = call(&state, create(), body).await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    assert!(!meeting(&pool, &open).await.unwrap().waiting_room_enabled);
+
+    // The cap counts open meetings; the two created above are 24 and 25.
     let mut seeded = 0;
-    for i in 1..CLI_MAX_OPEN_MEETINGS {
+    for i in 2..CLI_MAX_OPEN_MEETINGS {
         seeded = seed(&pool, &format!("{prefix}-{i}"), &device.user_id).await;
     }
     let (status, result) = call(&state, create(), json!({})).await;
@@ -115,7 +121,7 @@ async fn device_create() {
 
 #[tokio::test]
 #[serial]
-async fn cli_creator_starts_an_idle_meeting_without_hosting() {
+async fn cli_creator_starts_and_hosts_an_idle_meeting() {
     let (pool, state, device, prefix) = setup().await;
     let join = |room: &str| {
         let uri = format!("{MEETINGS}/{room}/join");
@@ -126,8 +132,8 @@ async fn cli_creator_starts_an_idle_meeting_without_hosting() {
     let (status, result) = call(&state, join(&room), json!({})).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["status"], "admitted");
-    assert_eq!(result["is_host"], false);
-    assert!(!room_token_claims(&result).is_host);
+    assert_eq!(result["is_host"], true);
+    assert!(room_token_claims(&result).is_host);
     assert_eq!(
         meeting(&pool, &room).await.unwrap().state.as_deref(),
         Some("active")
@@ -141,7 +147,7 @@ async fn cli_creator_starts_an_idle_meeting_without_hosting() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(!is_host);
+    assert!(is_host);
 
     // Joins that start nothing: an ended meeting, someone else's idle one, a missing one.
     let other = unique_user();

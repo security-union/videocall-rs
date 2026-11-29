@@ -14,8 +14,8 @@
 //! Axum extractors that authenticate the caller.
 //!
 //! - [`AuthUser`]: browser session JWT (cookie or bearer); a device JWT gets 403. The default.
-//! - [`CliOrBrowserUser`]: also accepts a device JWT. Only create, list, get meeting, join
-//!   and status.
+//! - [`CliOrBrowserUser`]: also accepts a device JWT. Only create, list, get meeting, join,
+//!   status and leave.
 //!
 //! The algorithm picks the path and the verifier pins it: HS256 only reaches the session
 //! decoder, EdDSA only [`crate::device_auth::verify_device_jwt`].
@@ -80,7 +80,8 @@ impl FromRequestParts<AppState> for AuthUser {
     }
 }
 
-/// Extractor for routes a CLI device may call (create, list, get meeting, join, status).
+/// Extractor for routes a CLI device may call (create, list, get meeting, join, status,
+/// leave).
 ///
 /// A browser session resolves like [`AuthUser`]; a device JWT must belong to a live device,
 /// whose row supplies `user_id` and `name`.

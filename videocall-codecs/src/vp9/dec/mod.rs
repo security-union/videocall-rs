@@ -15,81 +15,90 @@
  * license, shall be dual licensed as above, without any additional terms or
  * conditions.
  */
+// Portions derived from libvpx, Copyright (c) The WebM Project authors. See LICENSE-libvpx.
 
-//! Pure-Rust VP9 decoder for our own encoder's subset (Milestones 0 and 1).
+//! Pure-Rust VP9 Profile 0 (8-bit 4:2:0) decoder.
 //!
-//! Mirrors the pure-Rust encoder in [`crate::vp9::enc`]: it inverts the exact
-//! bitstream subset the encoder emits (Profile 0, error-resilient, `ALLOW_8X8`
-//! transforms, 16x16 max partition, tile columns) and reuses the bit-exact
-//! [`crate::vp9::common`] machinery — the boolean reader, token trees, dequant
-//! tables, inverse transforms, DC intra predictor, motion-vector reference
-//! derivation, integer-pel motion compensation, and the shared partition /
-//! entropy contexts — so the reconstruction it produces is byte-identical to the
-//! encoder's own reconstruction buffer.
+//! A port of the libvpx 1.15 decoder (`vp9/decoder/*`, the decoder-side parts
+//! of `vp9/common/*` and the C kernels of `vpx_dsp/*`), verified byte-for-byte
+//! against C libvpx by the oracle tests in `tests/oracle_vp9_decode.rs`.
+//! It handles the whole Profile 0 syntax: superframes, show-existing frames,
+//! intra-only frames, all block sizes, intra modes and transforms, lossless,
+//! segmentation, tiles, backward adaptation, compound and switchable-filter
+//! inter prediction, scaled references and the loop filter.
 //!
-//! The decoder walks each tile column's superblock tree in the identical
-//! recursive z-order as the encoder's pack walk, keeping the partition and
-//! per-plane entropy contexts in lockstep. Being pure Rust (no C libvpx), it
-//! compiles for `wasm32` and will back a future UniFFI/iOS wrapper.
-//!
-//! - **M0 (keyframe):** DC_PRED intra blocks, 8x8 luma / 4x4 chroma transforms.
-//! - **M1 (inter):** single-reference (LAST) integer-pel motion compensation with
-//!   ZEROMV / NEARESTMV / NEWMV modes, decoded via the stateful [`Vp9Decoder`],
-//!   which maintains the reference-buffer slots across a keyframe-plus-inter
-//!   sequence.
-//!
-//! Not yet covered: non-DC intra modes, sub-pel motion, compound prediction,
-//! loop filtering, larger transforms, and arbitrary-profile / non-error-resilient
-//! streams. Anything outside the subset is rejected with a [`DecodeError`] rather
-//! than decoded — this parses untrusted network input, so every path either
-//! reconstructs in-bounds pixels or returns an error; none panics.
+//! The input is untrusted network data: every path either reconstructs
+//! in-bounds pixels or returns a [`DecodeError`]. Like libvpx, a frame that
+//! fails puts the decoder in a "resync" state where only a keyframe or an
+//! intra-only frame is accepted next.
 
-mod detokenize;
+#![deny(unsafe_code)]
+
+mod decode;
 mod header;
+mod inter;
+mod intra;
+mod itx;
+mod loopfilter;
+mod probs;
+mod reader;
+mod tables;
+mod tokens;
+
+#[cfg(all(test, feature = "test-utils"))]
+mod tests;
 
 use std::rc::Rc;
 
-use crate::vp9::common::block::{
-    mi_cols as mi_cols_of, mi_rows as mi_rows_of, tile_offset, BlockSize, Partition,
-    PredictionMode, B_WIDTH_LOG2,
-};
-use crate::vp9::common::block::{TxMode, TxSize};
-use crate::vp9::common::bool_coder::BoolReader;
-use crate::vp9::common::frame_buffer::FrameBuffer;
-use crate::vp9::common::generated::{
-    DEFAULT_INTER_MODE_PROBS, DEFAULT_INTRA_INTER_PROBS, DEFAULT_PARTITION_PROBS,
-    DEFAULT_SINGLE_REF_PROBS, DEFAULT_SKIP_PROBS, KF_PARTITION_PROBS, KF_UV_MODE_PROBS,
-    KF_Y_MODE_PROBS,
-};
-use crate::vp9::common::idct::{idct4x4_add, idct8x8_add};
-use crate::vp9::common::inter_ctx::{intra_inter_context, single_ref_p1_context, InterNeighbor};
-use crate::vp9::common::inter_pred::{predict_inter_block, Plane as McPlane};
-use crate::vp9::common::intra_pred::build_intra_dc;
-use crate::vp9::common::mvref::{
-    find_mv_refs, Mv, MvRefGeom, MvRefInfo, INTRA_FRAME, LAST_FRAME, NONE_FRAME,
-};
-use crate::vp9::common::partition::{read_partition, PartitionContext};
+/// The decoded picture type ([`Vp9Decoder::decode`] returns them).
+pub use crate::vp9::common::frame_buffer::FrameBuffer;
 use crate::vp9::common::quant::{ac_quant, dc_quant};
-use crate::vp9::common::trees::{read_tree, INTER_MODE_TREE, INTRA_MODE_TREE};
-use detokenize::{decode_coefs, PlaneType, REF_TYPE_INTER, REF_TYPE_INTRA};
-use header::{parse_frame_header, FrameHeader, FrameType, REF_FRAMES};
+use decode::{Params, SegMaps, TileDec, Work};
+use header::{LoopFilterParams, Segmentation};
+use inter::Scale;
+use loopfilter::{filter_frame, LfInfo, LfMask, LfPlane};
+use probs::{
+    adapt_coef_probs, adapt_mode_probs, adapt_mv_probs, read_compressed_header,
+    CompressedHeaderInput, Counts, FrameContext,
+};
+use reader::BoolDecoder;
+use tables::{
+    ALTREF_FRAME, BLOCK_64X64, GOLDEN_FRAME, LAST_FRAME, SINGLE_REFERENCE, SWITCHABLE,
+    TX_MODE_SELECT,
+};
 
-mod readmv;
-use readmv::read_mv;
-
-/// A VP9 decode failure.
+/// Why a frame could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
     /// The bitstream ended before a required field/payload.
     Truncated,
-    /// A syntactically valid stream using a feature outside the supported subset.
+    /// A syntactically valid stream using a feature this decoder does not
+    /// handle (a profile other than 0).
     Unsupported(&'static str),
-    /// A malformed field (bad marker, sync code, or partition/leaf structure).
+    /// The bitstream violates the VP9 syntax or references missing state. The
+    /// decoder now waits for a keyframe or intra-only frame.
     Corrupt(&'static str),
-    /// Frame dimensions exceed [`MAX_DIM`]. Rejected at the header (before any
-    /// allocation) so an untrusted ~20-byte header cannot request a multi-gigabyte
-    /// buffer or overflow the 32-bit plane stride arithmetic on wasm32.
+    /// The frame is over a limit: a side over [`MAX_DIM`], an area over
+    /// [`DecoderLimits::max_frame_pixels`], or a new buffer that would take
+    /// the decoder's frame memory over [`DecoderLimits::max_held_bytes`].
+    /// Refused before anything is allocated for it, so an untrusted ~20-byte
+    /// header cannot request a multi-gigabyte buffer or overflow the 32-bit
+    /// plane stride arithmetic on wasm32. Like [`DecodeError::Corrupt`], the
+    /// decoder then waits for a keyframe or intra-only frame, which may be
+    /// within the limits again.
     TooLarge,
+    /// The packet decoded fine but carries no frame to display (a hidden
+    /// frame such as an alt-ref, or output held back while resyncing).
+    /// Returned only by [`Vp9Decoder::decode_frame`]; [`Vp9Decoder::decode`]
+    /// reports this as `Ok(None)`.
+    NotShown,
+    /// A packet without a superframe index holds more than
+    /// [`MAX_FRAMES_PER_PACKET`] frames. The first eight were decoded; the
+    /// rest were not, so the decoder waits for a keyframe or intra-only frame.
+    TooManyFrames,
+    /// [`Vp9Decoder::decode_until`] was told to stop between two frames of
+    /// one packet. The decoder waits for a keyframe or intra-only frame.
+    Interrupted,
 }
 
 impl std::fmt::Display for DecodeError {
@@ -99,112 +108,231 @@ impl std::fmt::Display for DecodeError {
             DecodeError::Unsupported(what) => write!(f, "unsupported VP9 feature: {what}"),
             DecodeError::Corrupt(what) => write!(f, "corrupt VP9 bitstream: {what}"),
             DecodeError::TooLarge => {
-                write!(f, "frame dimensions exceed the maximum of {MAX_DIM}")
+                write!(f, "VP9 frame is over the decoder's size or memory limit")
             }
+            DecodeError::NotShown => write!(f, "VP9 packet has no frame to show"),
+            DecodeError::TooManyFrames => write!(
+                f,
+                "VP9 packet holds more than {MAX_FRAMES_PER_PACKET} frames without an index"
+            ),
+            DecodeError::Interrupted => write!(f, "VP9 decode stopped between frames"),
         }
     }
 }
+
+impl std::error::Error for DecodeError {}
 
 /// Maximum decodable frame width/height in pixels. Comfortably covers 4K/UHD and
 /// any realistic call resolution; bounds every dimension-derived allocation.
 pub const MAX_DIM: u32 = 8192;
 
-impl std::error::Error for DecodeError {}
+/// Most frames one packet may hold. A superframe index can only describe
+/// eight; a packet without one is a concatenation libvpx decodes without
+/// any limit (`decoder_decode` in `vp9_dx_iface.c`), which lets a 4 MB
+/// packet carry hundreds of frames. Eight matches what an index allows.
+pub const MAX_FRAMES_PER_PACKET: usize = 8;
 
-/// DC_PRED discriminant (the only intra mode this decoder supports).
-const DC_PRED: u8 = 0;
+/// Most entries in the reuse pool (it tracks the buffers it handed out,
+/// referenced or not).
+const POOL_CAP: usize = 12;
 
-/// Which plane a transform block belongs to.
-#[derive(Clone, Copy)]
-enum Plane {
-    Y,
-    U,
-    V,
+/// Free buffers the pool keeps for reuse, all of the current frame size.
+/// A frame takes one while it decodes and a refresh gives one back, so two
+/// cover the steady state; more would only pin memory.
+const POOL_SPARE: usize = 2;
+
+/// Distinct frame buffers a decoder can legitimately need at once: eight
+/// reference slots holding different frames, the frame being decoded, and
+/// one spare. [`DecoderLimits::for_frame`] budgets this many full-size
+/// frames.
+pub const HELD_FRAMES: usize = 10;
+
+/// What a [`Vp9Decoder`] may allocate for one stream. Checked before any
+/// allocation; a frame over either limit is [`DecodeError::TooLarge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecoderLimits {
+    /// Largest frame area (width x height) in pixels. A pixel count rather
+    /// than per-side caps, so portrait and landscape frames of one
+    /// resolution class are treated alike.
+    pub max_frame_pixels: u64,
+    /// Most bytes of frame memory (reference slots, the frame being
+    /// decoded and the reuse pool, see [`Vp9Decoder::held_bytes`]) the
+    /// decoder keeps at once.
+    pub max_held_bytes: usize,
 }
 
-/// Per-mi decoded mode info the neighbor-context and MV-reference derivations
-/// read. Keyframe blocks are intra DC_PRED; inter blocks carry a real
-/// mode/reference/motion. Replicated across all mi units of a 16x16 leaf, exactly
-/// as the encoder stores its grid, so later neighbor lookups agree.
-#[derive(Clone)]
-struct DecMi {
-    /// Block skip flag (no coded residual).
-    skip: bool,
-    /// True for an inter (motion-compensated) block.
-    is_inter: bool,
-    /// Prediction mode (intra `DC_PRED` for keyframe blocks; an inter mode
-    /// otherwise). Feeds `find_mv_refs`'s neighbor mode counter.
-    mode: PredictionMode,
-    /// `ref_frame[0..2]` (`[INTRA_FRAME, NONE]` for intra, `[LAST_FRAME, NONE]`
-    /// for this encoder's inter blocks).
-    ref_frame: [i8; 2],
-    /// Block motion vector in 1/8-pel units (`ZERO` for intra / ZEROMV).
-    mv: Mv,
-    /// Intra luma mode (for the keyframe neighbor-mode context); `DC_PRED` only.
-    ymode: u8,
-}
-
-impl Default for DecMi {
+impl Default for DecoderLimits {
+    /// Only [`MAX_DIM`] per side and no memory cap: what [`Vp9Decoder::new`]
+    /// accepts.
     fn default() -> Self {
-        DecMi {
-            skip: false,
-            is_inter: false,
-            mode: PredictionMode::DcPred,
-            ref_frame: [INTRA_FRAME, NONE_FRAME],
-            mv: Mv::ZERO,
-            ymode: DC_PRED,
-        }
-    }
-}
-
-/// Per-plane entropy contexts (`above_context` / `left_context`) maintained
-/// across the coefficient decode, mirroring the encoder's `EntropyContext`. Luma
-/// is indexed in 4x4 units at full resolution; chroma at half resolution.
-struct EntropyContext {
-    above_y: Vec<u8>,
-    above_u: Vec<u8>,
-    above_v: Vec<u8>,
-    left_y: [u8; 16],
-    left_u: [u8; 8],
-    left_v: [u8; 8],
-}
-
-impl EntropyContext {
-    fn new(mi_cols_aligned: usize) -> Self {
         Self {
-            above_y: vec![0u8; 2 * mi_cols_aligned],
-            above_u: vec![0u8; mi_cols_aligned],
-            above_v: vec![0u8; mi_cols_aligned],
-            left_y: [0u8; 16],
-            left_u: [0u8; 8],
-            left_v: [0u8; 8],
+            max_frame_pixels: u64::from(MAX_DIM) * u64::from(MAX_DIM),
+            max_held_bytes: usize::MAX,
         }
     }
+}
 
-    fn reset_left(&mut self) {
-        self.left_y = [0u8; 16];
-        self.left_u = [0u8; 8];
-        self.left_v = [0u8; 8];
+impl DecoderLimits {
+    /// Frames up to `width x height` pixels (in either orientation), and
+    /// [`HELD_FRAMES`] of them in memory.
+    pub fn for_frame(width: u32, height: u32) -> Self {
+        Self {
+            max_frame_pixels: u64::from(width) * u64::from(height),
+            max_held_bytes: HELD_FRAMES * FrameBuffer::bytes_for(width, height),
+        }
     }
 }
 
-/// `combine_entropy_contexts(a, b)` = `(a != 0) + (b != 0)`.
-#[inline]
-fn ctx_combine(a: bool, b: bool) -> usize {
-    a as usize + b as usize
+/// The persistent decoder state the frame header reads and writes
+/// (`VP9_COMMON` + the parts of `VP9Decoder` it needs).
+pub(crate) struct State {
+    last_frame_key: bool,
+    last_intra_only: bool,
+    key_frame: bool,
+    intra_only: bool,
+    show_frame: bool,
+    show_existing: bool,
+    error_resilient: bool,
+    need_resync: bool,
+    refs: [Option<Rc<FrameBuffer>>; 8],
+    sign_bias: [bool; 4],
+    width: u32,
+    height: u32,
+    mi_cols: u32,
+    mi_rows: u32,
+    seg_maps: [Vec<u8>; 2],
+    seg_cur: usize,
+    allow_hp: bool,
+    interp_filter: u8,
+    lf: LoopFilterParams,
+    base_qindex: i32,
+    y_dc_delta_q: i32,
+    uv_dc_delta_q: i32,
+    uv_ac_delta_q: i32,
+    lossless: bool,
+    seg: Segmentation,
+    log2_tile_cols: u32,
+    log2_tile_rows: u32,
+    reset_frame_context: u8,
+    refresh_frame_context: bool,
+    frame_parallel: bool,
+    frame_context_idx: usize,
+    fc: FrameContext,
+    frame_contexts: [FrameContext; 4],
+    last_show_frame: bool,
+    last_width: u32,
+    last_height: u32,
+    /// [`DecoderLimits::max_frame_pixels`], checked at every frame size.
+    max_frame_pixels: u64,
 }
 
-/// A stateful VP9 decoder for the encoder's subset.
+impl State {
+    fn new() -> Self {
+        Self {
+            // libvpx zero-initialises VP9_COMMON, and KEY_FRAME is 0.
+            last_frame_key: true,
+            last_intra_only: false,
+            key_frame: true,
+            intra_only: false,
+            show_frame: false,
+            show_existing: false,
+            error_resilient: false,
+            need_resync: true,
+            refs: Default::default(),
+            sign_bias: [false; 4],
+            width: 0,
+            height: 0,
+            mi_cols: 0,
+            mi_rows: 0,
+            seg_maps: [Vec::new(), Vec::new()],
+            seg_cur: 0,
+            allow_hp: false,
+            interp_filter: 0,
+            lf: LoopFilterParams::default(),
+            base_qindex: 0,
+            y_dc_delta_q: 0,
+            uv_dc_delta_q: 0,
+            uv_ac_delta_q: 0,
+            lossless: false,
+            seg: Segmentation::default(),
+            log2_tile_cols: 0,
+            log2_tile_rows: 0,
+            reset_frame_context: 0,
+            refresh_frame_context: false,
+            frame_parallel: false,
+            frame_context_idx: 0,
+            fc: FrameContext::uninitialized(),
+            frame_contexts: [
+                FrameContext::uninitialized(),
+                FrameContext::uninitialized(),
+                FrameContext::uninitialized(),
+                FrameContext::uninitialized(),
+            ],
+            last_show_frame: false,
+            last_width: 0,
+            last_height: 0,
+            max_frame_pixels: DecoderLimits::default().max_frame_pixels,
+        }
+    }
+}
+
+/// A stateful VP9 decoder.
 ///
-/// Maintains the eight reference-buffer slots across a frame sequence so inter
-/// frames can motion-compensate against the previous reconstruction. Decode a
-/// keyframe first (which populates every slot), then feed each subsequent inter
-/// frame to [`Vp9Decoder::decode_frame`].
+/// Feed it the packets of one stream in order with [`Vp9Decoder::decode`].
+/// It keeps the eight reference slots, the four saved probability contexts
+/// and the previous frame's motion field and segment map across calls, the
+/// way libvpx does.
 pub struct Vp9Decoder {
-    /// `REF_FRAMES` reference-buffer slots. `Rc` so a keyframe can refresh all
-    /// eight without cloning the pixels; each holds a border-extended
-    /// reconstruction ready for motion compensation.
-    refs: [Option<Rc<FrameBuffer>>; REF_FRAMES],
+    st: State,
+    work: Work,
+    /// (mi_rows, mi_cols) the work buffers are sized for.
+    work_dims: (u32, u32),
+    pool: Vec<Rc<FrameBuffer>>,
+    counts: Box<Counts>,
+    /// `vpx_codec_alg_priv_t::si.h != 0`: a keyframe or intra-only frame has
+    /// been seen by the stream-info peek.
+    started: bool,
+    /// `vpx_codec_alg_priv_t::need_resync`: output is held back until a
+    /// keyframe or intra-only frame decodes after an error.
+    ctx_need_resync: bool,
+    stats: DecodeStats,
+    limits: DecoderLimits,
+}
+
+/// Counters of the coding tools seen by a [`Vp9Decoder`].
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DecodeStats {
+    /// Frames decoded successfully (show-existing headers included).
+    pub frames: u64,
+    pub keyframes: u64,
+    pub intra_only: u64,
+    pub show_existing: u64,
+    /// Decoded frames with `show_frame = 0`.
+    pub hidden: u64,
+    pub error_resilient: u64,
+    /// Frames without backward adaptation (error-resilient or frame-parallel).
+    pub no_adaptation: u64,
+    pub segmentation: u64,
+    pub lossless: u64,
+    pub switchable_filter: u64,
+    pub tx_select: u64,
+    /// Frames allowing compound prediction.
+    pub compound_frames: u64,
+    pub max_log2_tile_cols: u32,
+    pub max_log2_tile_rows: u32,
+    /// Pixels (width x height) of every frame decoded, show-existing
+    /// headers excluded: the work done, for decode budgets.
+    pub pixels: u64,
+    /// Inter frames whose size differs from the previous frame.
+    pub resized_inter: u64,
+    pub prev_frame_mvs: u64,
+    pub loop_filtered: u64,
+    /// Loop-filtered frames with a sharpness above 0.
+    pub sharpened: u64,
+    /// Frames whose segment data is absolute (`abs_delta`), not deltas.
+    pub seg_abs_delta: u64,
+    /// Block-level counters.
+    pub blocks: decode::BlockStats,
 }
 
 impl Default for Vp9Decoder {
@@ -213,926 +341,667 @@ impl Default for Vp9Decoder {
     }
 }
 
+/// One decoded frame inside a packet.
+struct Decoded {
+    /// Offset just past the frame's data.
+    end: usize,
+    /// The frame and whether it is shown.
+    frame: Rc<FrameBuffer>,
+    show: bool,
+}
+
 impl Vp9Decoder {
-    /// A decoder with no reference history. The first frame must be a keyframe.
+    /// A decoder with no reference history. The first frame must be a keyframe
+    /// (or an intra-only frame). Accepts any frame up to [`MAX_DIM`] per
+    /// side ([`DecoderLimits::default`]).
     pub fn new() -> Self {
+        Self::with_limits(DecoderLimits::default())
+    }
+
+    /// [`Vp9Decoder::new`] refusing frames over `limits` with
+    /// [`DecodeError::TooLarge`], before anything is allocated for them.
+    pub fn with_limits(limits: DecoderLimits) -> Self {
+        let mut st = State::new();
+        st.max_frame_pixels = limits.max_frame_pixels;
         Self {
-            refs: std::array::from_fn(|_| None),
+            st,
+            work: Work::default(),
+            work_dims: (0, 0),
+            pool: Vec::new(),
+            counts: Box::default(),
+            started: false,
+            ctx_need_resync: true,
+            stats: DecodeStats::default(),
+            limits,
         }
     }
 
-    /// Decode one frame (keyframe or inter) from `bytes`, update the reference
-    /// slots per the frame's refresh mask, and return the reconstruction (borders
-    /// already extended, so it can serve directly as a later reference).
-    ///
-    /// An inter frame decoded before any keyframe — or one referencing an empty
-    /// slot — is rejected with [`DecodeError::Corrupt`] rather than reading
-    /// uninitialized state.
-    pub fn decode_frame(&mut self, bytes: &[u8]) -> Result<Rc<FrameBuffer>, DecodeError> {
-        // Reference sizes for the header parser: an inter frame inherits its
-        // dimensions from `ref_frame_idx[0]`'s buffer rather than coding them.
-        let ref_sizes: [Option<(u32, u32)>; REF_FRAMES] =
-            std::array::from_fn(|i| self.refs[i].as_ref().map(|f| (f.crop_width, f.crop_height)));
-        let hdr = parse_frame_header(bytes, Some(&ref_sizes))?;
+    /// The limits this decoder enforces.
+    pub fn limits(&self) -> DecoderLimits {
+        self.limits
+    }
 
-        let reference: Option<Rc<FrameBuffer>> = match hdr.frame_type {
-            FrameType::Key => None,
-            FrameType::Inter => Some(
-                self.refs[hdr.ref_frame_idx[0] as usize]
-                    .clone()
-                    .ok_or(DecodeError::Corrupt("inter frame references an empty slot"))?,
-            ),
+    /// Decode one packet (a frame or a superframe) and return the frame to
+    /// show, if any. This is `vpx_codec_decode` followed by
+    /// `vpx_codec_get_frame`.
+    ///
+    /// On error the decoder waits for a keyframe or intra-only frame, as
+    /// libvpx does. The returned frame stays valid; the decoder never writes
+    /// into a buffer the caller still holds.
+    pub fn decode(&mut self, data: &[u8]) -> Result<Option<Rc<FrameBuffer>>, DecodeError> {
+        self.decode_until(data, &|| false)
+    }
+
+    /// [`Vp9Decoder::decode`] that asks `stop` before every frame after the
+    /// first of a multi-frame packet, and returns
+    /// [`DecodeError::Interrupted`] when it says to stop. A decode thread
+    /// passes its stop flag, so a hostile packet of many frames cannot keep
+    /// it past a stop request for more than one frame.
+    pub fn decode_until(
+        &mut self,
+        data: &[u8],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Rc<FrameBuffer>>, DecodeError> {
+        if data.is_empty() {
+            return Err(DecodeError::Truncated);
+        }
+        let mut last: Option<(Rc<FrameBuffer>, bool)> = None;
+        match parse_superframe_index(data)? {
+            Some((sizes, count)) => {
+                let mut start = 0usize;
+                for (i, &size) in sizes[..count].iter().enumerate() {
+                    if size > data.len() - start {
+                        return Err(DecodeError::Corrupt("invalid frame size in index"));
+                    }
+                    if i > 0 && stop() {
+                        return Err(self.abandon(DecodeError::Interrupted));
+                    }
+                    let d = self.decode_one(&data[start..start + size])?;
+                    last = Some((d.frame, d.show));
+                    start += size;
+                }
+            }
+            None => {
+                let mut start = 0usize;
+                let mut frames = 0usize;
+                while start < data.len() {
+                    if frames == MAX_FRAMES_PER_PACKET {
+                        return Err(self.abandon(DecodeError::TooManyFrames));
+                    }
+                    if frames > 0 && stop() {
+                        return Err(self.abandon(DecodeError::Interrupted));
+                    }
+                    let d = self.decode_one(&data[start..])?;
+                    frames += 1;
+                    last = Some((d.frame, d.show));
+                    start += d.end.max(1);
+                    // Account for suboptimal termination by the encoder.
+                    while start < data.len() && data[start] == 0 {
+                        start += 1;
+                    }
+                }
+            }
+        }
+        Ok(match last {
+            Some((frame, true)) if !self.ctx_need_resync => Some(frame),
+            _ => None,
+        })
+    }
+
+    /// Frames of this packet were left undecoded: the reference chain is
+    /// broken, so wait for a keyframe or intra-only frame, as after an error.
+    fn abandon(&mut self, error: DecodeError) -> DecodeError {
+        self.st.need_resync = true;
+        self.ctx_need_resync = true;
+        error
+    }
+
+    /// Decode one packet and return the frame it shows.
+    ///
+    /// Like [`Vp9Decoder::decode`], but a packet with nothing to show is
+    /// reported as [`DecodeError::NotShown`]. An inter frame decoded before any
+    /// keyframe is rejected with [`DecodeError::Corrupt`].
+    pub fn decode_frame(&mut self, data: &[u8]) -> Result<Rc<FrameBuffer>, DecodeError> {
+        self.decode(data)?.ok_or(DecodeError::NotShown)
+    }
+
+    /// `decode_one` of `vp9_dx_iface.c`.
+    fn decode_one(&mut self, data: &[u8]) -> Result<Decoded, DecodeError> {
+        if !self.started {
+            if !peek_is_intra(data)? {
+                return Err(DecodeError::Corrupt(
+                    "a keyframe is required to start decoding",
+                ));
+            }
+            self.started = true;
+        }
+        match self.receive(data) {
+            Ok(d) => {
+                let st = &self.st;
+                if self.ctx_need_resync && !st.need_resync && (st.intra_only || st.key_frame) {
+                    self.ctx_need_resync = false;
+                }
+                Ok(d)
+            }
+            Err(e) => {
+                self.st.need_resync = true;
+                self.ctx_need_resync = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// A frame buffer of the right size nobody else holds, or a new one if
+    /// the decoder's frame memory stays within
+    /// [`DecoderLimits::max_held_bytes`].
+    fn take_buffer(&mut self, w: u32, h: u32) -> Result<FrameBuffer, DecodeError> {
+        // Only buffers of the current size are ever reused: drop the rest,
+        // so a stream that keeps changing size cannot fill the pool with
+        // buffers nothing will take.
+        self.pool
+            .retain(|f| f.crop_width == w && f.crop_height == h);
+        if let Some(i) = self.pool.iter().position(|f| Rc::strong_count(f) == 1) {
+            if let Ok(fb) = Rc::try_unwrap(self.pool.swap_remove(i)) {
+                return Ok(fb);
+            }
+        }
+        let need = FrameBuffer::bytes_for(w, h);
+        if self.held_bytes().saturating_add(need) > self.limits.max_held_bytes {
+            return Err(DecodeError::TooLarge);
+        }
+        Ok(FrameBuffer::new(w, h))
+    }
+
+    /// Keeps `frame` for reuse once nobody else holds it: at most
+    /// [`POOL_SPARE`] free buffers and [`POOL_CAP`] entries.
+    fn give_back(&mut self, frame: &Rc<FrameBuffer>) {
+        self.pool.push(Rc::clone(frame));
+        let mut spare = 0;
+        self.pool.retain(|f| {
+            if Rc::strong_count(f) > 1 {
+                return true;
+            }
+            spare += 1;
+            spare <= POOL_SPARE
+        });
+        while self.pool.len() > POOL_CAP {
+            // Every entry is referenced elsewhere: forgetting one frees nothing.
+            self.pool.remove(0);
+        }
+    }
+
+    /// What the frames decoded so far used, for tests and diagnostics.
+    pub fn stats(&self) -> &DecodeStats {
+        &self.stats
+    }
+
+    /// Bytes of frame memory this decoder keeps alive: every distinct
+    /// buffer in its reference slots or its reuse pool, counted once.
+    /// Buffers a caller still holds are counted while the decoder holds
+    /// them too.
+    pub fn held_bytes(&self) -> usize {
+        let mut seen: Vec<*const FrameBuffer> = Vec::new();
+        let mut total = 0;
+        for frame in self.st.refs.iter().flatten().chain(self.pool.iter()) {
+            let ptr = Rc::as_ptr(frame);
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                total += frame.allocated_bytes();
+            }
+        }
+        total
+    }
+
+    /// `vp9_receive_compressed_data` + `vp9_decode_frame` + `swap_frame_buffers`.
+    fn receive(&mut self, data: &[u8]) -> Result<Decoded, DecodeError> {
+        let hdr = self.st.read_uncompressed_header(data)?;
+        if let Some(slot) = hdr.show_existing {
+            let frame = self.st.refs[slot]
+                .clone()
+                .ok_or(DecodeError::Corrupt("show_existing_frame of an empty slot"))?;
+            self.st.last_width = self.st.width;
+            self.st.last_height = self.st.height;
+            self.stats.frames += 1;
+            self.stats.show_existing += 1;
+            return Ok(Decoded {
+                end: 1,
+                frame,
+                show: true,
+            });
+        }
+        let first = &data[hdr.uncompressed_size.min(data.len())..];
+        if hdr.header_size > first.len() {
+            return Err(DecodeError::Corrupt(
+                "truncated packet or corrupt header length",
+            ));
+        }
+
+        let st = &mut self.st;
+        let use_prev_frame_mvs = !st.error_resilient
+            && st.width == st.last_width
+            && st.height == st.last_height
+            && !st.last_intra_only
+            && st.last_show_frame
+            && !st.last_frame_key;
+
+        st.fc = st.frame_contexts[st.frame_context_idx].clone();
+        if !st.fc.initialized {
+            return Err(DecodeError::Corrupt("uninitialized entropy context"));
+        }
+        let intra_only = st.key_frame || st.intra_only;
+        let compound_allowed = !intra_only
+            && (st.sign_bias[2] != st.sign_bias[1] || st.sign_bias[3] != st.sign_bias[1]);
+        let ch = {
+            let mut r = BoolDecoder::new(&first[..hdr.header_size])?;
+            let inp = CompressedHeaderInput {
+                lossless: st.lossless,
+                intra_only,
+                interp_switchable: st.interp_filter == SWITCHABLE,
+                compound_allowed,
+                allow_hp: st.allow_hp,
+            };
+            let ch = read_compressed_header(&mut r, &mut st.fc, &inp);
+            if r.has_error() {
+                return Err(DecodeError::Corrupt("frame data header is corrupted"));
+            }
+            ch
+        };
+        let tile_data = &first[hdr.header_size..];
+
+        // vp9_setup_compound_reference_mode
+        let sb = st.sign_bias;
+        let (comp_fixed_ref, comp_var_ref) = if sb[LAST_FRAME as usize] == sb[GOLDEN_FRAME as usize]
+        {
+            (ALTREF_FRAME, [LAST_FRAME, GOLDEN_FRAME])
+        } else if sb[LAST_FRAME as usize] == sb[ALTREF_FRAME as usize] {
+            (GOLDEN_FRAME, [LAST_FRAME, ALTREF_FRAME])
+        } else {
+            (LAST_FRAME, [GOLDEN_FRAME, ALTREF_FRAME])
         };
 
-        let mut recon = decode_frame_inner(&hdr, bytes, reference.as_deref())?;
-        // Extend borders so this reconstruction can be motion-compensated against
-        // by the next inter frame, matching the encoder's `extend_borders` on the
-        // reference before the following frame is coded.
-        recon.extend_borders();
-        let frame = Rc::new(recon);
+        // References and their scale factors.
+        let mut ref_rcs: [Option<Rc<FrameBuffer>>; 3] = Default::default();
+        let mut scales = [Scale::new(1, 1, 1, 1); 3];
+        if !intra_only {
+            for i in 0..3 {
+                let rf = st.refs[hdr.ref_slots[i]]
+                    .clone()
+                    .ok_or(DecodeError::Corrupt("reference slot is empty"))?;
+                scales[i] = Scale::new(rf.crop_width, rf.crop_height, st.width, st.height);
+                ref_rcs[i] = Some(rf);
+            }
+        }
 
-        // Install the new frame into every slot its refresh mask selects.
-        for (i, slot) in self.refs.iter_mut().enumerate() {
-            if hdr.refresh_frame_flags & (1u8 << i) != 0 {
+        // setup_segmentation_dequant
+        let mut dequant = [[[0i16; 2]; 2]; 8];
+        for (i, dq) in dequant.iter_mut().enumerate() {
+            let q = st.seg.qindex(i, st.base_qindex);
+            dq[0] = [dc_quant(q, st.y_dc_delta_q), ac_quant(q, 0)];
+            dq[1] = [dc_quant(q, st.uv_dc_delta_q), ac_quant(q, st.uv_ac_delta_q)];
+        }
+
+        let (mi_rows, mi_cols) = (st.mi_rows, st.mi_cols);
+        let params = Params {
+            mi_rows,
+            mi_cols,
+            intra_only,
+            allow_hp: st.allow_hp,
+            interp_filter: st.interp_filter,
+            tx_mode: ch.tx_mode,
+            reference_mode: ch.reference_mode,
+            comp_fixed_ref,
+            comp_var_ref,
+            sign_bias: st.sign_bias,
+            seg: st.seg.clone(),
+            lossless: st.lossless,
+            dequant,
+            use_prev_frame_mvs,
+            filter_level: st.lf.filter_level,
+            scales,
+            aligned_w: (st.width.div_ceil(8) * 8) as i32,
+            aligned_h: (st.height.div_ceil(8) * 8) as i32,
+        };
+        let lf_info = LfInfo::new(&st.lf, &st.seg);
+        let (width, height) = (st.width, st.height);
+        let adapt = !st.error_resilient && !st.frame_parallel;
+
+        // The frame's buffer first: its memory check comes before any
+        // allocation for this frame.
+        let mut fb = self.take_buffer(width, height)?;
+
+        // Per-frame buffers.
+        if self.work_dims != (mi_rows, mi_cols) {
+            let n = (mi_rows * mi_cols) as usize;
+            self.work.grid = vec![Default::default(); n];
+            self.work.mvs = [vec![Default::default(); n], vec![Default::default(); n]];
+            self.work_dims = (mi_rows, mi_cols);
+        }
+        let aligned_cols = (mi_cols.div_ceil(8) * 8) as usize;
+        let sb_cols = mi_cols.div_ceil(8) as usize;
+        let sb_rows = mi_rows.div_ceil(8) as usize;
+        {
+            let w = &mut self.work;
+            w.above_nz[0].clear();
+            w.above_nz[0].resize(2 * aligned_cols, 0);
+            for p in 1..3 {
+                w.above_nz[p].clear();
+                w.above_nz[p].resize(aligned_cols, 0);
+            }
+            w.above_part.clear();
+            w.above_part.resize(aligned_cols, 0);
+            w.lfms.clear();
+            if params.filter_level != 0 {
+                w.lfms.resize(sb_rows * sb_cols, LfMask::default());
+            }
+        }
+        *self.counts = Counts::default();
+
+        // get_tile_buffers + setup_token_decoder for every tile up front.
+        let (l2c, l2r) = (self.st.log2_tile_cols, self.st.log2_tile_rows);
+        let tile_cols = 1usize << l2c;
+        let tile_rows = 1usize << l2r;
+        let mut readers: Vec<(BoolDecoder, usize)> = Vec::with_capacity(tile_cols * tile_rows);
+        {
+            let mut pos = 0usize;
+            for r in 0..tile_rows {
+                for c in 0..tile_cols {
+                    let last = r == tile_rows - 1 && c == tile_cols - 1;
+                    let size = if last {
+                        tile_data.len() - pos
+                    } else {
+                        if tile_data.len() - pos < 4 {
+                            return Err(DecodeError::Corrupt(
+                                "truncated packet or corrupt tile length",
+                            ));
+                        }
+                        let s = u32::from_be_bytes([
+                            tile_data[pos],
+                            tile_data[pos + 1],
+                            tile_data[pos + 2],
+                            tile_data[pos + 3],
+                        ]) as usize;
+                        pos += 4;
+                        if s > tile_data.len() - pos {
+                            return Err(DecodeError::Corrupt(
+                                "truncated packet or corrupt tile size",
+                            ));
+                        }
+                        s
+                    };
+                    if size == 0 {
+                        return Err(DecodeError::Corrupt(
+                            "truncated packet or corrupt tile length",
+                        ));
+                    }
+                    readers.push((BoolDecoder::new(&tile_data[pos..pos + size])?, pos));
+                    pos += size;
+                }
+            }
+        }
+
+        let st = &mut self.st;
+        let seg_n = (mi_rows * mi_cols) as usize;
+        let (m0, m1) = st.seg_maps.split_at_mut(1);
+        let (cur_map, last_map) = if st.seg_cur == 0 {
+            (&mut m0[0], &m1[0])
+        } else {
+            (&mut m1[0], &m0[0])
+        };
+        let refs = [
+            ref_rcs[0].as_deref(),
+            ref_rcs[1].as_deref(),
+            ref_rcs[2].as_deref(),
+        ];
+        let mut end = 0usize;
+        let mut block_stats = decode::BlockStats::default();
+        let mut failure: Option<DecodeError> = None;
+        let mut readers = readers.into_iter();
+        'tiles: for tr in 0..tile_rows {
+            let row_start = tile_offset(tr as u32, mi_rows, l2r);
+            let row_end = tile_offset(tr as u32 + 1, mi_rows, l2r);
+            for tc in 0..tile_cols {
+                let Some((r, tile_pos)) = readers.next() else {
+                    failure = Some(DecodeError::Corrupt("missing tile"));
+                    break 'tiles;
+                };
+                let col_start = tile_offset(tc as u32, mi_cols, l2c);
+                let col_end = tile_offset(tc as u32 + 1, mi_cols, l2c);
+                let mut td = TileDec {
+                    p: &params,
+                    fc: &st.fc,
+                    lf: &lf_info,
+                    w: &mut self.work,
+                    seg_maps: SegMaps {
+                        cur: &mut cur_map[..seg_n],
+                        last: &last_map[..seg_n],
+                    },
+                    fb: &mut fb,
+                    refs,
+                    counts: if adapt { Some(&mut self.counts) } else { None },
+                    r,
+                    mi_col_start: col_start,
+                    mi_col_end: col_end,
+                    left_nz: [[0; 16]; 3],
+                    left_part: [0; 8],
+                    corrupted: false,
+                    stats: Default::default(),
+                    error: None,
+                };
+                let mut mi_row = row_start;
+                while mi_row < row_end {
+                    td.left_nz = [[0; 16]; 3];
+                    td.left_part = [0; 8];
+                    let mut mi_col = col_start;
+                    while mi_col < col_end {
+                        td.decode_partition(mi_row, mi_col, BLOCK_64X64, 4);
+                        mi_col += 8;
+                    }
+                    if let Some(e) = td.error.take() {
+                        failure = Some(e);
+                        break 'tiles;
+                    }
+                    if td.corrupted {
+                        failure = Some(DecodeError::Corrupt("failed to decode tile data"));
+                        break 'tiles;
+                    }
+                    mi_row += 8;
+                }
+                end = tile_pos + td.r.find_end();
+                block_stats.add(&td.stats);
+            }
+        }
+        if let Some(e) = failure {
+            return Err(e);
+        }
+
+        if params.filter_level != 0 {
+            let [(y, yo, ys), (u, uo, us), (v, vo, vs)] = fb.planes_mut();
+            let planes = [
+                LfPlane {
+                    data: y,
+                    origin: yo,
+                    stride: ys,
+                },
+                LfPlane {
+                    data: u,
+                    origin: uo,
+                    stride: us,
+                },
+                LfPlane {
+                    data: v,
+                    origin: vo,
+                    stride: vs,
+                },
+            ];
+            filter_frame(&lf_info, planes, &mut self.work.lfms, mi_rows, mi_cols);
+        }
+
+        let st = &mut self.st;
+        if adapt {
+            let pre = st.frame_contexts[st.frame_context_idx].clone();
+            adapt_coef_probs(
+                &mut st.fc,
+                &pre,
+                &self.counts,
+                intra_only,
+                st.last_frame_key,
+            );
+            if !intra_only {
+                adapt_mode_probs(
+                    &mut st.fc,
+                    &pre,
+                    &self.counts,
+                    st.interp_filter == SWITCHABLE,
+                    ch.tx_mode == TX_MODE_SELECT,
+                );
+                adapt_mv_probs(&mut st.fc, &pre, &self.counts, st.allow_hp);
+            }
+        }
+        if st.refresh_frame_context {
+            st.frame_contexts[st.frame_context_idx] = st.fc.clone();
+        }
+
+        // swap_frame_buffers and the bookkeeping after it.
+        let frame = Rc::new(fb);
+        for (i, slot) in st.refs.iter_mut().enumerate() {
+            if hdr.refresh_frame_flags & (1 << i) != 0 {
                 *slot = Some(Rc::clone(&frame));
             }
         }
-        Ok(frame)
+        st.last_show_frame = st.show_frame;
+        if !intra_only {
+            self.work.mvs_cur = 1 - self.work.mvs_cur;
+        }
+        if st.seg.enabled {
+            st.seg_cur = 1 - st.seg_cur;
+        }
+        st.last_width = st.width;
+        st.last_height = st.height;
+        let show = st.show_frame;
+
+        let fs = &mut self.stats;
+        fs.frames += 1;
+        fs.keyframes += st.key_frame as u64;
+        fs.intra_only += (!st.key_frame && st.intra_only) as u64;
+        fs.hidden += (!show) as u64;
+        fs.error_resilient += st.error_resilient as u64;
+        fs.no_adaptation += (!adapt) as u64;
+        fs.segmentation += st.seg.enabled as u64;
+        fs.lossless += st.lossless as u64;
+        fs.switchable_filter += (!intra_only && st.interp_filter == SWITCHABLE) as u64;
+        fs.tx_select += (ch.tx_mode == TX_MODE_SELECT) as u64;
+        fs.compound_frames += (ch.reference_mode != SINGLE_REFERENCE) as u64;
+        fs.max_log2_tile_cols = fs.max_log2_tile_cols.max(l2c);
+        fs.max_log2_tile_rows = fs.max_log2_tile_rows.max(l2r);
+        fs.resized_inter += (!intra_only && params.scales.iter().any(|sc| sc.is_scaled())) as u64;
+        fs.prev_frame_mvs += use_prev_frame_mvs as u64;
+        fs.loop_filtered += (params.filter_level != 0) as u64;
+        fs.pixels += u64::from(width) * u64::from(height);
+        fs.sharpened += (params.filter_level != 0 && st.lf.sharpness != 0) as u64;
+        fs.seg_abs_delta += (st.seg.enabled && st.seg.abs_delta) as u64;
+        fs.blocks.add(&block_stats);
+        self.give_back(&frame);
+        Ok(Decoded {
+            end: (data.len() - tile_data.len()) + end,
+            frame,
+            show,
+        })
     }
 }
 
-/// Decode a single VP9 keyframe of the encoder's subset into a reconstruction
-/// buffer whose exported I420 equals the encoder's own reconstruction.
-///
-/// A convenience wrapper over [`Vp9Decoder`] for a standalone keyframe; inter
-/// frames require the stateful decoder so it can reach the reference history.
-pub fn decode_keyframe(bytes: &[u8]) -> Result<FrameBuffer, DecodeError> {
-    let hdr = parse_frame_header(bytes, None)?;
-    if hdr.frame_type != FrameType::Key {
-        return Err(DecodeError::Unsupported("non-keyframe (use Vp9Decoder)"));
-    }
-    decode_frame_inner(&hdr, bytes, None)
+/// `get_tile_offset`.
+fn tile_offset(idx: u32, mis: u32, log2: u32) -> u32 {
+    let sb = mis.div_ceil(8);
+    let off = ((idx * sb) >> log2) << 3;
+    off.min(mis)
 }
 
-/// Decode one frame's tile payloads into a fresh reconstruction buffer, given its
-/// already-parsed header and (for inter frames) the LAST reference.
-fn decode_frame_inner(
-    hdr: &FrameHeader,
-    bytes: &[u8],
-    reference: Option<&FrameBuffer>,
-) -> Result<FrameBuffer, DecodeError> {
-    if hdr.tx_mode != TxMode::Allow8X8 {
-        return Err(DecodeError::Unsupported("tx_mode != ALLOW_8X8"));
-    }
-    let is_keyframe = hdr.frame_type == FrameType::Key;
-    if !is_keyframe && reference.is_none() {
-        return Err(DecodeError::Corrupt("inter frame without a reference"));
-    }
-
-    let mi_rows = mi_rows_of(hdr.height);
-    let mi_cols = mi_cols_of(hdr.width);
-    let mi_cols_aligned = ((mi_cols + 7) & !7) as usize;
-    let q = hdr.base_qindex as i32;
-    let dequant = [dc_quant(q, 0), ac_quant(q, 0)];
-
-    let mut dec = FrameDecoder {
-        mi_rows,
-        mi_cols,
-        mi_cols_aligned,
-        dequant,
-        recon: FrameBuffer::new(hdr.width, hdr.height),
-        grid: vec![DecMi::default(); (mi_rows * mi_cols) as usize],
-        reference,
-        is_keyframe,
-        tile_col_start: 0,
-        tile_col_end: mi_cols,
+/// `vp9_parse_superframe_index`: the frame sizes, if the packet ends with a
+/// superframe index.
+fn parse_superframe_index(data: &[u8]) -> Result<Option<([usize; 8], usize)>, DecodeError> {
+    let Some(&marker) = data.last() else {
+        return Ok(None);
     };
-
-    // Tile columns: all but the last carry a 4-byte big-endian size prefix.
-    let tiles = tile_geometry(mi_cols, hdr.log2_tile_cols);
-    let tile_data = &bytes[hdr.tile_data_offset()..];
-    let n = tiles.len();
-    let mut pos = 0usize;
-    for (i, &(col_start, col_end)) in tiles.iter().enumerate() {
-        let size = if i + 1 < n {
-            if pos + 4 > tile_data.len() {
-                return Err(DecodeError::Truncated);
-            }
-            let s = u32::from_be_bytes([
-                tile_data[pos],
-                tile_data[pos + 1],
-                tile_data[pos + 2],
-                tile_data[pos + 3],
-            ]) as usize;
-            pos += 4;
-            s
-        } else {
-            tile_data.len() - pos
-        };
-        if pos + size > tile_data.len() {
-            return Err(DecodeError::Truncated);
-        }
-        let tile_bytes = &tile_data[pos..pos + size];
-        pos += size;
-        dec.decode_tile(tile_bytes, col_start, col_end)?;
+    if marker & 0xe0 != 0xc0 {
+        return Ok(None);
     }
-
-    Ok(dec.recon)
+    let frames = (marker & 7) as usize + 1;
+    let mag = ((marker >> 3) & 3) as usize + 1;
+    let index_sz = 2 + mag * frames;
+    if data.len() < index_sz {
+        return Err(DecodeError::Corrupt("superframe index is truncated"));
+    }
+    let base = data.len() - index_sz;
+    if data[base] != marker {
+        return Err(DecodeError::Corrupt("superframe index markers differ"));
+    }
+    let mut sizes = [0usize; 8];
+    let mut x = base + 1;
+    for s in sizes.iter_mut().take(frames) {
+        let mut v = 0usize;
+        for j in 0..mag {
+            v |= (data[x] as usize) << (j * 8);
+            x += 1;
+        }
+        *s = v;
+    }
+    Ok(Some((sizes, frames)))
 }
 
-/// The `1 << log2` tile-column mi spans `[col_start, col_end)` for `mi_cols`.
-fn tile_geometry(mi_cols: u32, log2: u32) -> Vec<(u32, u32)> {
-    (0..(1u32 << log2))
-        .map(|i| {
-            (
-                tile_offset(i, mi_cols, log2),
-                tile_offset(i + 1, mi_cols, log2),
-            )
-        })
-        .collect()
+/// `decoder_peek_si_internal`: whether the frame is a keyframe or an
+/// intra-only frame (what a fresh decoder needs to start).
+fn peek_is_intra(data: &[u8]) -> Result<bool, DecodeError> {
+    let mut rb = reader::BitReader::new(data);
+    if data.is_empty() {
+        return Err(DecodeError::Truncated);
+    }
+    if rb.literal(2)? != 2 {
+        return Err(DecodeError::Corrupt("invalid frame marker"));
+    }
+    let mut profile = rb.bit()? | (rb.bit()? << 1);
+    if profile > 2 {
+        profile += rb.bit()?;
+    }
+    if profile != 0 {
+        return Err(DecodeError::Unsupported("VP9 profile other than 0"));
+    }
+    if rb.bit()? != 0 {
+        // show_existing_frame: there is nothing to show yet.
+        return Ok(false);
+    }
+    if data.len() < 10 {
+        return Err(DecodeError::Truncated);
+    }
+    let is_kf = rb.bit()? == 0;
+    let show_frame = rb.bit()? != 0;
+    let error_resilient = rb.bit()? != 0;
+    if is_kf {
+        if rb.literal(24)? != 0x49_83_42 {
+            return Err(DecodeError::Corrupt("invalid frame sync code"));
+        }
+        if rb.literal(3)? == 7 {
+            return Err(DecodeError::Unsupported("4:4:4 (sRGB) in profile 0"));
+        }
+        return Ok(true);
+    }
+    let intra_only = if show_frame { false } else { rb.bit()? != 0 };
+    if !error_resilient {
+        rb.literal(2)?;
+    }
+    if intra_only && rb.literal(24)? != 0x49_83_42 {
+        return Err(DecodeError::Corrupt("invalid frame sync code"));
+    }
+    Ok(intra_only)
 }
 
-/// The block one partition level below `bsize` for the fixed full split.
-fn split_child(bsize: BlockSize) -> BlockSize {
-    match bsize {
-        BlockSize::B64X64 => BlockSize::B32X32,
-        BlockSize::B32X32 => BlockSize::B16X16,
-        BlockSize::B16X16 => BlockSize::B8X8,
-        _ => unreachable!("split_child only descends 64→32→16→8"),
-    }
+/// Decode a single standalone VP9 keyframe (or an intra-only frame).
+///
+/// A convenience wrapper over [`Vp9Decoder`]; inter frames need the stateful
+/// decoder so it can reach the reference history.
+pub fn decode_keyframe(bytes: &[u8]) -> Result<FrameBuffer, DecodeError> {
+    let frame = {
+        let mut dec = Vp9Decoder::new();
+        dec.decode(bytes)?.ok_or(DecodeError::NotShown)?
+    };
+    Rc::try_unwrap(frame).map_err(|_| DecodeError::Corrupt("decoded frame is still shared"))
 }
-
-/// One frame's decode state: geometry, quantizer, the reconstruction buffer, the
-/// per-mi decoded mode-info grid the neighbor-context derivations read, and (for
-/// inter frames) the LAST reference the motion compensation reads.
-struct FrameDecoder<'a> {
-    mi_rows: u32,
-    mi_cols: u32,
-    mi_cols_aligned: usize,
-    dequant: [i16; 2],
-    recon: FrameBuffer,
-    grid: Vec<DecMi>,
-    /// The LAST reference (border-extended) for inter motion compensation, or
-    /// `None` on a keyframe.
-    reference: Option<&'a FrameBuffer>,
-    is_keyframe: bool,
-    /// Left mi-column bound of the tile being decoded (inclusive): its left edge
-    /// is a frame edge for intra prediction, entropy/partition contexts, and the
-    /// MV-reference column clamp.
-    tile_col_start: u32,
-    /// Right mi-column bound of the tile (exclusive): caps the MV-reference scan.
-    tile_col_end: u32,
-}
-
-impl FrameDecoder<'_> {
-    #[inline]
-    fn idx(&self, mi_row: u32, mi_col: u32) -> usize {
-        (mi_row * self.mi_cols + mi_col) as usize
-    }
-
-    fn plane_ro(&self, p: Plane) -> (usize, usize, i32, i32) {
-        let (_d, o, s, w, h) = match p {
-            Plane::Y => self.recon.y(),
-            Plane::U => self.recon.u(),
-            Plane::V => self.recon.v(),
-        };
-        (o, s, w as i32, h as i32)
-    }
-
-    fn plane_mut(&mut self, p: Plane) -> &mut [u8] {
-        match p {
-            Plane::Y => self.recon.y_mut().0,
-            Plane::U => self.recon.u_mut().0,
-            Plane::V => self.recon.v_mut().0,
-        }
-    }
-
-    /// Decode one tile column into the shared reconstruction buffer.
-    fn decode_tile(
-        &mut self,
-        bytes: &[u8],
-        col_start: u32,
-        col_end: u32,
-    ) -> Result<(), DecodeError> {
-        self.tile_col_start = col_start;
-        self.tile_col_end = col_end;
-
-        let mut r = BoolReader::new(bytes);
-        let mut pc = PartitionContext::new(self.mi_cols_aligned);
-        let mut ec = EntropyContext::new(self.mi_cols_aligned);
-
-        let mut mi_row = 0;
-        while mi_row < self.mi_rows {
-            pc.reset_left();
-            ec.reset_left();
-            let mut mi_col = col_start;
-            while mi_col < col_end {
-                self.decode_sb(&mut r, &mut pc, &mut ec, mi_row, mi_col, BlockSize::B64X64)?;
-                mi_col += 8;
-            }
-            mi_row += 8;
-        }
-        Ok(())
-    }
-
-    /// Recursive superblock decode (inverse of `pack_sb`): read the partition,
-    /// then either decode a leaf or recurse into four children in z-order.
-    fn decode_sb(
-        &mut self,
-        r: &mut BoolReader,
-        pc: &mut PartitionContext,
-        ec: &mut EntropyContext,
-        mi_row: u32,
-        mi_col: u32,
-        bsize: BlockSize,
-    ) -> Result<(), DecodeError> {
-        if mi_row >= self.mi_rows || mi_col >= self.mi_cols {
-            return Ok(());
-        }
-        let bs = (1u32 << B_WIDTH_LOG2[bsize as usize]) / 4;
-        // Keyframes use the fixed KF partition probabilities; inter frames use the
-        // (default, no-update) frame-context partition probabilities.
-        let partition_probs = if self.is_keyframe {
-            &KF_PARTITION_PROBS
-        } else {
-            &DEFAULT_PARTITION_PROBS
-        };
-        let partition = read_partition(
-            r,
-            pc,
-            bs,
-            mi_row,
-            mi_col,
-            bsize,
-            self.mi_rows,
-            self.mi_cols,
-            partition_probs,
-        );
-
-        match partition {
-            Partition::None => {
-                match bsize {
-                    BlockSize::B8X8 => {
-                        if self.is_keyframe {
-                            self.decode_leaf_8x8(r, ec, mi_row, mi_col)?
-                        } else {
-                            self.decode_inter_leaf_8x8(r, ec, mi_row, mi_col)?
-                        }
-                    }
-                    BlockSize::B16X16 => {
-                        if self.is_keyframe {
-                            self.decode_leaf16(r, ec, mi_row, mi_col)?
-                        } else {
-                            self.decode_inter_leaf16(r, ec, mi_row, mi_col)?
-                        }
-                    }
-                    // Our encoder never codes a 32x32/64x64 leaf.
-                    _ => return Err(DecodeError::Corrupt("unexpected leaf block size")),
-                }
-                // subsize == bsize for PARTITION_NONE.
-                pc.update(mi_row, mi_col, bsize, bsize);
-            }
-            Partition::Split => {
-                if bsize == BlockSize::B8X8 {
-                    return Err(DecodeError::Corrupt("split of an 8x8 block"));
-                }
-                let sub = split_child(bsize);
-                self.decode_sb(r, pc, ec, mi_row, mi_col, sub)?;
-                self.decode_sb(r, pc, ec, mi_row, mi_col + bs, sub)?;
-                self.decode_sb(r, pc, ec, mi_row + bs, mi_col, sub)?;
-                self.decode_sb(r, pc, ec, mi_row + bs, mi_col + bs, sub)?;
-            }
-            // The encoder emits only NONE or SPLIT.
-            Partition::Horz | Partition::Vert => {
-                return Err(DecodeError::Unsupported("HORZ/VERT partition (M2)"))
-            }
-        }
-        Ok(())
-    }
-
-    // --- Keyframe (intra) leaves -------------------------------------------
-
-    /// Read a keyframe leaf's skip flag and DC intra modes, storing them into the
-    /// given mi units. Returns the skip flag. Supports DC_PRED only.
-    fn read_leaf_modes(
-        &mut self,
-        r: &mut BoolReader,
-        mi_row: u32,
-        mi_col: u32,
-        units: &[(u32, u32)],
-    ) -> Result<bool, DecodeError> {
-        let above_skip = mi_row > 0 && self.grid[self.idx(mi_row - 1, mi_col)].skip;
-        let left_skip =
-            mi_col > self.tile_col_start && self.grid[self.idx(mi_row, mi_col - 1)].skip;
-        let ctx = above_skip as usize + left_skip as usize;
-        let skip = r.read(DEFAULT_SKIP_PROBS[ctx]) != 0;
-
-        let a_mode = if mi_row > 0 {
-            self.grid[self.idx(mi_row - 1, mi_col)].ymode
-        } else {
-            DC_PRED
-        };
-        let l_mode = if mi_col > self.tile_col_start {
-            self.grid[self.idx(mi_row, mi_col - 1)].ymode
-        } else {
-            DC_PRED
-        };
-        let y_mode = read_tree(
-            r,
-            &INTRA_MODE_TREE,
-            &KF_Y_MODE_PROBS[a_mode as usize][l_mode as usize],
-        ) as u8;
-        let _uv_mode = read_tree(r, &INTRA_MODE_TREE, &KF_UV_MODE_PROBS[y_mode as usize]) as u8;
-        if y_mode != DC_PRED {
-            return Err(DecodeError::Unsupported("non-DC intra mode"));
-        }
-
-        let mi = DecMi {
-            skip,
-            ymode: y_mode,
-            ..DecMi::default()
-        };
-        for &(dr, dc) in units {
-            let i = self.idx(mi_row + dr, mi_col + dc);
-            self.grid[i] = mi.clone();
-        }
-        Ok(skip)
-    }
-
-    /// Decode one intra 8x8 mode-info block (luma 8x8, chroma 4x4).
-    fn decode_leaf_8x8(
-        &mut self,
-        r: &mut BoolReader,
-        ec: &mut EntropyContext,
-        mi_row: u32,
-        mi_col: u32,
-    ) -> Result<(), DecodeError> {
-        let skip = self.read_leaf_modes(r, mi_row, mi_col, &[(0, 0)])?;
-        let up = mi_row > 0;
-        let left = mi_col > self.tile_col_start;
-
-        // Luma 8x8.
-        let ay = (mi_col * 2) as usize;
-        let ly = ((mi_row & 7) * 2) as usize;
-        let pt_y = ctx_combine(
-            ec.above_y[ay] != 0 || ec.above_y[ay + 1] != 0,
-            ec.left_y[ly] != 0 || ec.left_y[ly + 1] != 0,
-        );
-        let he_y = self.intra_recon_tx(
-            r,
-            Plane::Y,
-            TxSize::Tx8X8,
-            (mi_row * 8) as usize,
-            (mi_col * 8) as usize,
-            up,
-            left,
-            skip,
-            pt_y,
-            PlaneType::Y,
-        );
-        ec.above_y[ay] = he_y;
-        ec.above_y[ay + 1] = he_y;
-        ec.left_y[ly] = he_y;
-        ec.left_y[ly + 1] = he_y;
-
-        // Chroma U/V 4x4 (single 4x4 unit → single entropy entry).
-        let au = mi_col as usize;
-        let lu = (mi_row & 7) as usize;
-        let cy = (mi_row * 4) as usize;
-        let cx = (mi_col * 4) as usize;
-
-        let pt_u = ctx_combine(ec.above_u[au] != 0, ec.left_u[lu] != 0);
-        let he_u = self.intra_recon_tx(
-            r,
-            Plane::U,
-            TxSize::Tx4X4,
-            cy,
-            cx,
-            up,
-            left,
-            skip,
-            pt_u,
-            PlaneType::Uv,
-        );
-        ec.above_u[au] = he_u;
-        ec.left_u[lu] = he_u;
-
-        let pt_v = ctx_combine(ec.above_v[au] != 0, ec.left_v[lu] != 0);
-        let he_v = self.intra_recon_tx(
-            r,
-            Plane::V,
-            TxSize::Tx4X4,
-            cy,
-            cx,
-            up,
-            left,
-            skip,
-            pt_v,
-            PlaneType::Uv,
-        );
-        ec.above_v[au] = he_v;
-        ec.left_v[lu] = he_v;
-
-        Ok(())
-    }
-
-    /// Decode one intra 16x16 leaf: four 8x8 luma transforms in raster order plus
-    /// one 8x8 transform per chroma plane, replicated across its 2x2 mi units.
-    fn decode_leaf16(
-        &mut self,
-        r: &mut BoolReader,
-        ec: &mut EntropyContext,
-        mi_row: u32,
-        mi_col: u32,
-    ) -> Result<(), DecodeError> {
-        let units = [(0, 0), (0, 1), (1, 0), (1, 1)];
-        let skip = self.read_leaf_modes(r, mi_row, mi_col, &units)?;
-        let up_blk = mi_row > 0;
-        let left_blk = mi_col > self.tile_col_start;
-
-        // Luma: four 8x8 transforms in raster order (TL, TR, BL, BR).
-        let base_ay = (mi_col * 2) as usize;
-        let base_ly = ((mi_row & 7) * 2) as usize;
-        for sr in 0..2u32 {
-            for sc in 0..2u32 {
-                let ay = base_ay + (sc * 2) as usize;
-                let ly = base_ly + (sr * 2) as usize;
-                let pt = ctx_combine(
-                    ec.above_y[ay] != 0 || ec.above_y[ay + 1] != 0,
-                    ec.left_y[ly] != 0 || ec.left_y[ly + 1] != 0,
-                );
-                let he = self.intra_recon_tx(
-                    r,
-                    Plane::Y,
-                    TxSize::Tx8X8,
-                    (mi_row * 8 + sr * 8) as usize,
-                    (mi_col * 8 + sc * 8) as usize,
-                    sr > 0 || up_blk,
-                    sc > 0 || left_blk,
-                    skip,
-                    pt,
-                    PlaneType::Y,
-                );
-                ec.above_y[ay] = he;
-                ec.above_y[ay + 1] = he;
-                ec.left_y[ly] = he;
-                ec.left_y[ly + 1] = he;
-            }
-        }
-
-        self.decode_leaf16_chroma(
-            r,
-            ec,
-            mi_row,
-            mi_col,
-            up_blk,
-            left_blk,
-            skip,
-            REF_TYPE_INTRA,
-        );
-        Ok(())
-    }
-
-    /// DC-predict one transform block into `recon`, then (unless the block is
-    /// skipped) decode its coefficients and add the inverse transform. Returns the
-    /// entropy-context flag (`1` if the block has any non-zero coefficient).
-    #[allow(clippy::too_many_arguments)]
-    fn intra_recon_tx(
-        &mut self,
-        r: &mut BoolReader,
-        plane: Plane,
-        tx_size: TxSize,
-        y_px: usize,
-        x_px: usize,
-        up: bool,
-        left: bool,
-        skip: bool,
-        pt: usize,
-        ptype: PlaneType,
-    ) -> u8 {
-        let dequant = self.dequant;
-        let (org, stride, fw, fh) = self.plane_ro(plane);
-        let off = org + y_px * stride + x_px;
-        let rdata = self.plane_mut(plane);
-
-        build_intra_dc(
-            rdata,
-            off,
-            stride,
-            tx_size,
-            up,
-            left,
-            x_px as i32,
-            y_px as i32,
-            fw,
-            fh,
-        );
-
-        if skip {
-            return 0;
-        }
-
-        let (eob, dq) = decode_coefs(r, tx_size, ptype, REF_TYPE_INTRA, pt, dequant);
-        add_residual(tx_size, eob, &dq, &mut rdata[off..], stride);
-        (eob > 0) as u8
-    }
-
-    // --- Inter leaves ------------------------------------------------------
-
-    /// Read one inter block's mode info (`pack_leaf_inter` inverse): skip,
-    /// `is_inter`, single-ref, the inter mode, and the NEWMV difference. `bsize`
-    /// selects the `mv_ref_blocks` neighborhood. Returns `(skip, mode, mv)`.
-    ///
-    /// Only this encoder's subset is accepted: an intra block, a non-LAST
-    /// reference, or a non-integer (non-multiple-of-16) motion vector is rejected.
-    /// Rejecting non-integer MVs both matches the encoder (whose emitted MVs are
-    /// always integer-pel) and keeps motion compensation a pure block copy whose
-    /// reads the umv-border clamp proves in-bounds — so a hostile MV can never
-    /// index out of the reference's 64-pixel border.
-    fn read_inter_mode_info(
-        &self,
-        r: &mut BoolReader,
-        mi_row: u32,
-        mi_col: u32,
-        bsize: BlockSize,
-    ) -> Result<(bool, PredictionMode, Mv), DecodeError> {
-        let above = self.inter_neighbor(mi_row.checked_sub(1), Some(mi_col));
-        let left = if mi_col > self.tile_col_start {
-            self.inter_neighbor(Some(mi_row), Some(mi_col - 1))
-        } else {
-            None
-        };
-
-        // skip.
-        let above_skip = above.is_some() && self.grid[self.idx(mi_row - 1, mi_col)].skip;
-        let left_skip = left.is_some() && self.grid[self.idx(mi_row, mi_col - 1)].skip;
-        let skip = r.read(DEFAULT_SKIP_PROBS[above_skip as usize + left_skip as usize]) != 0;
-
-        // is_inter — always 1 for this encoder's inter frames.
-        let is_inter = r.read(DEFAULT_INTRA_INTER_PROBS[intra_inter_context(above, left)]) != 0;
-        if !is_inter {
-            return Err(DecodeError::Unsupported("intra block in inter frame"));
-        }
-
-        // tx_size: ALLOW_8X8 is not TX_MODE_SELECT → no bits.
-
-        // reference frame: single_ref_p1 = 0 selects LAST; a 1 bit would select a
-        // reference this encoder never emits.
-        if r.read(DEFAULT_SINGLE_REF_PROBS[single_ref_p1_context(above, left)][0]) != 0 {
-            return Err(DecodeError::Unsupported("non-LAST reference"));
-        }
-
-        // inter mode, using the MV-reference-derived mode context.
-        let (mode_context, refs) = self.mv_refs_at(mi_row, mi_col, bsize);
-        let inter_offset = read_tree(
-            r,
-            &INTER_MODE_TREE,
-            &DEFAULT_INTER_MODE_PROBS[mode_context as usize],
-        );
-        // INTER_OFFSET: NEARESTMV→0, NEARMV→1, ZEROMV→2, NEWMV→3.
-        let mode = match inter_offset {
-            0 => PredictionMode::NearestMv,
-            1 => PredictionMode::NearMv,
-            2 => PredictionMode::ZeroMv,
-            _ => PredictionMode::NewMv,
-        };
-
-        // interp filter: fixed EIGHTTAP (not SWITCHABLE) → no bits.
-
-        let mv = match mode {
-            PredictionMode::ZeroMv => Mv::ZERO,
-            PredictionMode::NearestMv => refs[0],
-            PredictionMode::NearMv => refs[1],
-            // NEWMV codes the MV difference against the nearest reference MV.
-            _ => read_mv(r, refs[0]),
-        };
-
-        // Integer-pel invariant: every MV this encoder emits (and every reference
-        // candidate it selects for NEAREST/ZERO) is a multiple of 16 in 1/8-pel
-        // units. Anything else is a malformed stream; reject it before motion
-        // compensation so the block copy stays on integer sample positions.
-        if mv.row % 16 != 0 || mv.col % 16 != 0 {
-            return Err(DecodeError::Corrupt("non-integer motion vector"));
-        }
-
-        Ok((skip, mode, mv))
-    }
-
-    /// Neighbor descriptor for the inter prediction contexts, or `None` at a
-    /// frame edge (mirrors `above_mi` / `left_mi == NULL`).
-    fn inter_neighbor(&self, mi_row: Option<u32>, mi_col: Option<u32>) -> Option<InterNeighbor> {
-        let (r, c) = (mi_row?, mi_col?);
-        if r >= self.mi_rows || c >= self.mi_cols {
-            return None;
-        }
-        let mi = &self.grid[self.idx(r, c)];
-        Some(InterNeighbor {
-            is_inter: mi.is_inter,
-            ref0: mi.ref_frame[0],
-            ref1: mi.ref_frame[1],
-        })
-    }
-
-    /// `find_mv_refs` at `(mi_row, mi_col)` for block size `bsize`, reading the
-    /// decoded neighbor grid exactly as the encoder does (rows span the frame,
-    /// columns the current tile). Returns `(mode_context, [nearest, near])`.
-    fn mv_refs_at(&self, mi_row: u32, mi_col: u32, bsize: BlockSize) -> (u8, [Mv; 2]) {
-        let (mi_rows, mi_cols) = (self.mi_rows as i32, self.mi_cols as i32);
-        let cols = self.mi_cols;
-        let (tcs, tce) = (self.tile_col_start as i32, self.tile_col_end as i32);
-        let grid = &self.grid;
-        let geom = MvRefGeom {
-            mi_rows,
-            mi_cols,
-            ref_frame: LAST_FRAME,
-            ref_sign_bias: [0; 4],
-            allow_hp: false,
-        };
-        find_mv_refs(
-            |r, c| {
-                if r < 0 || c < tcs || r >= mi_rows || c >= tce {
-                    None
-                } else {
-                    let mi = &grid[(r as u32 * cols + c as u32) as usize];
-                    Some(MvRefInfo {
-                        mode: mi.mode as u8,
-                        ref_frame: mi.ref_frame,
-                        mv: [mi.mv, Mv::ZERO],
-                    })
-                }
-            },
-            mi_row as i32,
-            mi_col as i32,
-            bsize,
-            &geom,
-        )
-    }
-
-    /// Store one inter leaf's decoded mode info into its mi unit(s). A 16x16 leaf
-    /// replicates the info across all four units (as the encoder does) so later
-    /// neighbor lookups agree.
-    fn store_inter_mi(
-        &mut self,
-        mi_row: u32,
-        mi_col: u32,
-        units: &[(u32, u32)],
-        skip: bool,
-        mode: PredictionMode,
-        mv: Mv,
-    ) {
-        let mi = DecMi {
-            skip,
-            is_inter: true,
-            mode,
-            ref_frame: [LAST_FRAME, NONE_FRAME],
-            mv,
-            ymode: DC_PRED,
-        };
-        for &(dr, dc) in units {
-            let i = self.idx(mi_row + dr, mi_col + dc);
-            self.grid[i] = mi.clone();
-        }
-    }
-
-    /// Motion-compensate every plane of a leaf (`bsize_mi` mi units square) from
-    /// the reference into `recon`, a pure integer-pel block copy.
-    fn motion_compensate(&mut self, mi_row: u32, mi_col: u32, mv: Mv, bsize_mi: i32) {
-        // `reference` is a shared borrow independent of `self.recon`, so copy it
-        // out before mutably borrowing the reconstruction buffer.
-        let reference = self
-            .reference
-            .expect("inter leaf requires a reference (validated at frame entry)");
-        let (mi_rows, mi_cols) = (self.mi_rows as i32, self.mi_cols as i32);
-        for plane in [McPlane::Y, McPlane::U, McPlane::V] {
-            predict_inter_block(
-                reference,
-                &mut self.recon,
-                plane,
-                mi_row as i32,
-                mi_col as i32,
-                mv,
-                bsize_mi,
-                mi_rows,
-                mi_cols,
-            );
-        }
-    }
-
-    /// Decode one inter 8x8 leaf: single-MV block copy (8x8 luma / 4x4 chroma)
-    /// then one 8x8 luma and one 4x4 residual per chroma plane.
-    fn decode_inter_leaf_8x8(
-        &mut self,
-        r: &mut BoolReader,
-        ec: &mut EntropyContext,
-        mi_row: u32,
-        mi_col: u32,
-    ) -> Result<(), DecodeError> {
-        let (skip, mode, mv) = self.read_inter_mode_info(r, mi_row, mi_col, BlockSize::B8X8)?;
-        self.store_inter_mi(mi_row, mi_col, &[(0, 0)], skip, mode, mv);
-        self.motion_compensate(mi_row, mi_col, mv, 1);
-
-        // Luma 8x8.
-        let ay = (mi_col * 2) as usize;
-        let ly = ((mi_row & 7) * 2) as usize;
-        let pt_y = ctx_combine(
-            ec.above_y[ay] != 0 || ec.above_y[ay + 1] != 0,
-            ec.left_y[ly] != 0 || ec.left_y[ly + 1] != 0,
-        );
-        let he_y = self.inter_recon_tx(
-            r,
-            Plane::Y,
-            TxSize::Tx8X8,
-            (mi_row * 8) as usize,
-            (mi_col * 8) as usize,
-            skip,
-            pt_y,
-            PlaneType::Y,
-        );
-        ec.above_y[ay] = he_y;
-        ec.above_y[ay + 1] = he_y;
-        ec.left_y[ly] = he_y;
-        ec.left_y[ly + 1] = he_y;
-
-        // Chroma U/V 4x4.
-        let au = mi_col as usize;
-        let lu = (mi_row & 7) as usize;
-        let cy = (mi_row * 4) as usize;
-        let cx = (mi_col * 4) as usize;
-
-        let pt_u = ctx_combine(ec.above_u[au] != 0, ec.left_u[lu] != 0);
-        let he_u = self.inter_recon_tx(
-            r,
-            Plane::U,
-            TxSize::Tx4X4,
-            cy,
-            cx,
-            skip,
-            pt_u,
-            PlaneType::Uv,
-        );
-        ec.above_u[au] = he_u;
-        ec.left_u[lu] = he_u;
-
-        let pt_v = ctx_combine(ec.above_v[au] != 0, ec.left_v[lu] != 0);
-        let he_v = self.inter_recon_tx(
-            r,
-            Plane::V,
-            TxSize::Tx4X4,
-            cy,
-            cx,
-            skip,
-            pt_v,
-            PlaneType::Uv,
-        );
-        ec.above_v[au] = he_v;
-        ec.left_v[lu] = he_v;
-
-        Ok(())
-    }
-
-    /// Decode one inter 16x16 leaf: one 16x16-luma / 8x8-chroma block copy, then
-    /// four 8x8 luma residual transforms and one 8x8 transform per chroma plane.
-    fn decode_inter_leaf16(
-        &mut self,
-        r: &mut BoolReader,
-        ec: &mut EntropyContext,
-        mi_row: u32,
-        mi_col: u32,
-    ) -> Result<(), DecodeError> {
-        let (skip, mode, mv) = self.read_inter_mode_info(r, mi_row, mi_col, BlockSize::B16X16)?;
-        let units = [(0, 0), (0, 1), (1, 0), (1, 1)];
-        self.store_inter_mi(mi_row, mi_col, &units, skip, mode, mv);
-        self.motion_compensate(mi_row, mi_col, mv, 2);
-
-        // Luma: four 8x8 residual transforms in raster order (TL, TR, BL, BR).
-        let base_ay = (mi_col * 2) as usize;
-        let base_ly = ((mi_row & 7) * 2) as usize;
-        for sr in 0..2u32 {
-            for sc in 0..2u32 {
-                let ay = base_ay + (sc * 2) as usize;
-                let ly = base_ly + (sr * 2) as usize;
-                let pt = ctx_combine(
-                    ec.above_y[ay] != 0 || ec.above_y[ay + 1] != 0,
-                    ec.left_y[ly] != 0 || ec.left_y[ly + 1] != 0,
-                );
-                let he = self.inter_recon_tx(
-                    r,
-                    Plane::Y,
-                    TxSize::Tx8X8,
-                    (mi_row * 8 + sr * 8) as usize,
-                    (mi_col * 8 + sc * 8) as usize,
-                    skip,
-                    pt,
-                    PlaneType::Y,
-                );
-                ec.above_y[ay] = he;
-                ec.above_y[ay + 1] = he;
-                ec.left_y[ly] = he;
-                ec.left_y[ly + 1] = he;
-            }
-        }
-
-        self.decode_leaf16_chroma(r, ec, mi_row, mi_col, false, false, skip, REF_TYPE_INTER);
-        Ok(())
-    }
-
-    /// Decode the two chroma planes of a 16x16 leaf: one 8x8 transform each,
-    /// covering the two 4x4 entropy entries. Shared by the intra and inter 16x16
-    /// paths, which differ only in the coefficient reference type and whether the
-    /// prediction already sits in `recon` (inter, `up`/`left` unused) or is
-    /// DC-predicted here (intra).
-    #[allow(clippy::too_many_arguments)]
-    fn decode_leaf16_chroma(
-        &mut self,
-        r: &mut BoolReader,
-        ec: &mut EntropyContext,
-        mi_row: u32,
-        mi_col: u32,
-        up_blk: bool,
-        left_blk: bool,
-        skip: bool,
-        ref_type: usize,
-    ) {
-        let au = mi_col as usize;
-        let lu = (mi_row & 7) as usize;
-        let cy = (mi_row * 4) as usize;
-        let cx = (mi_col * 4) as usize;
-
-        for (plane, above, left) in [
-            (Plane::U, &mut ec.above_u, &mut ec.left_u),
-            (Plane::V, &mut ec.above_v, &mut ec.left_v),
-        ] {
-            let pt = ctx_combine(
-                above[au] != 0 || above[au + 1] != 0,
-                left[lu] != 0 || left[lu + 1] != 0,
-            );
-            let he = if ref_type == REF_TYPE_INTRA {
-                self.intra_recon_tx(
-                    r,
-                    plane,
-                    TxSize::Tx8X8,
-                    cy,
-                    cx,
-                    up_blk,
-                    left_blk,
-                    skip,
-                    pt,
-                    PlaneType::Uv,
-                )
-            } else {
-                self.inter_recon_tx(r, plane, TxSize::Tx8X8, cy, cx, skip, pt, PlaneType::Uv)
-            };
-            above[au] = he;
-            above[au + 1] = he;
-            left[lu] = he;
-            left[lu + 1] = he;
-        }
-    }
-
-    /// Add one inter transform block's residual onto its already-placed
-    /// motion-compensated prediction. Returns the entropy-context flag.
-    #[allow(clippy::too_many_arguments)]
-    fn inter_recon_tx(
-        &mut self,
-        r: &mut BoolReader,
-        plane: Plane,
-        tx_size: TxSize,
-        y_px: usize,
-        x_px: usize,
-        skip: bool,
-        pt: usize,
-        ptype: PlaneType,
-    ) -> u8 {
-        if skip {
-            return 0;
-        }
-        let dequant = self.dequant;
-        let (org, stride, _, _) = self.plane_ro(plane);
-        let off = org + y_px * stride + x_px;
-        let (eob, dq) = decode_coefs(r, tx_size, ptype, REF_TYPE_INTER, pt, dequant);
-        let rdata = self.plane_mut(plane);
-        add_residual(tx_size, eob, &dq, &mut rdata[off..], stride);
-        (eob > 0) as u8
-    }
-}
-
-/// Inverse-transform a decoded coefficient block onto `dest` (at the block's
-/// top-left) when it has any non-zero coefficient. A no-op for an empty block.
-fn add_residual(tx_size: TxSize, eob: usize, dq: &[i16; 64], dest: &mut [u8], stride: usize) {
-    if eob == 0 {
-        return;
-    }
-    match tx_size {
-        TxSize::Tx4X4 => {
-            let block: [i16; 16] = dq[..16].try_into().expect("4x4 block is 16 coeffs");
-            idct4x4_add(&block, dest, stride);
-        }
-        TxSize::Tx8X8 => idct8x8_add(dq, dest, stride),
-        _ => unreachable!("decoder only supports 4x4 and 8x8 transforms"),
-    }
-}
-
-// The oracle round-trip tests build synthetic sources from `crate::testing`,
-// which only exists under `test-utils`.
-#[cfg(all(test, feature = "test-utils"))]
-mod tests;

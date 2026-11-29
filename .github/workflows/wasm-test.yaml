@@ -61,8 +61,8 @@ jobs:
       - name: Run tests for videocall-codecs (default, C-free)
         run: nix-shell default.nix -A shells.wasm-tests --run "cd videocall-codecs && cargo test"
 
-      - name: Run oracle tests for videocall-codecs (libvpx)
-        run: nix-shell default.nix -A shells.wasm-tests --run 'cargo test -p videocall-codecs --features "libvpx test-utils"'
+      - name: Run oracle, fuzz and perf-gate tests for videocall-codecs (libvpx oracle)
+        run: nix-shell default.nix -A shells.wasm-tests --run 'cargo test -p videocall-codecs --features "native test-utils"'
 
       - name: Run tests for neteq
         run: nix-shell default.nix -A shells.wasm-tests --run "cd neteq && cargo test --no-default-features --features web"

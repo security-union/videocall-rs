@@ -22,6 +22,14 @@ publish = true
 changelog_update = true
 git_release_enable = true
 
+# The client's control logic as a checked state machine; published on its
+# own so clients outside this workspace can depend on it by version.
+[[package]]
+name = "videocall-core"
+publish = true
+changelog_update = true
+git_release_enable = true
+
 [[package]]
 name = "videocall-cli"
 publish = true

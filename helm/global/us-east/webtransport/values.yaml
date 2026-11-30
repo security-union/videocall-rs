@@ -11,7 +11,7 @@ rustlemania-webtransport:
   image:
     repository: securityunion/videocall-media-server
     pullPolicy: IfNotPresent
-    tag: main-4c21b15d@sha256:aead8b9565528b520c93d6fe3e195f0a348eb816a69084c609e2147630349fcf
+    tag: main-adbc8125@sha256:bfcc370af5269e49443cd00002a307f10698e07d32b1e6d701227ece2e773aeb
 
   env:
     - name: RUST_LOG

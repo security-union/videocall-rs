@@ -61,7 +61,12 @@ else
       API = "${apiOrigin}"
       CLI = "${cli}"
       LOGIN = "${loginScript}"
-      KEY_DIR = "/home/alice/.config/videocall"
+      # The CLI's config dir (no VIDEOCALL_CONFIG_DIR here). Linux has no
+      # keychain, so login keeps the key in a file named after the origin and
+      # records key_store = "file" in config.toml beside it.
+      KEY_DIR = "/home/alice/.videocall"
+      KEY_FILE = KEY_DIR + "/http_127.0.0.1%3A8081.toml"
+      CONFIG_FILE = KEY_DIR + "/config.toml"
 
 
       def as_alice(command):
@@ -115,7 +120,9 @@ else
           mock("POST", "/_mock/reject-next-exchange")
           rc, out = human_approves_and_pastes(url)
           assert rc != 0 and "login failed" in out, (rc, out)
-          machine.fail(f"ls {KEY_DIR}/*.toml")
+          # Not even the directory: the key and config.toml are written only
+          # after a successful exchange.
+          machine.fail(f"test -e {KEY_DIR}")
           assert mock("GET", "/_mock/state")["exchanges"] == 0
 
       with subtest("login --remote, approved by the human"):
@@ -132,8 +139,11 @@ else
 
       with subtest("key file is private"):
           machine.succeed(f"test \"$(stat -c '%a %U' {KEY_DIR})\" = '700 alice'")
-          machine.succeed(f"test \"$(ls {KEY_DIR}/*.toml | wc -l)\" = 1")
-          machine.succeed(f"test \"$(stat -c '%a %U' {KEY_DIR}/*.toml)\" = '600 alice'")
+          files = sorted(machine.succeed(f"ls -A {KEY_DIR}").split())
+          assert files == ["config.toml", "http_127.0.0.1%3A8081.toml"], files
+          machine.succeed(f"test \"$(stat -c '%a %U' {KEY_FILE})\" = '600 alice'")
+          machine.succeed(f"test \"$(stat -c '%a %U' {CONFIG_FILE})\" = '600 alice'")
+          machine.succeed(f"grep -qx 'key_store = \"file\"' {CONFIG_FILE}")
 
       with subtest("auth status is valid"):
           code, out = cli_status()
@@ -152,7 +162,9 @@ else
           assert code == 0, code
           deletes = mock("GET", "/_mock/state")["deletes"]
           machine.succeed(as_alice(f"{CLI} auth logout --api-url {API}"))
-          machine.fail(f"ls {KEY_DIR}/*.toml")
+          # The key goes; config.toml (the key store choice, no secret) stays.
+          files = machine.succeed(f"ls -A {KEY_DIR}").split()
+          assert files == ["config.toml"], files
           state = mock("GET", "/_mock/state")
           assert state["deletes"] == deletes + 1, state
           assert all(d["revoked"] for d in state["devices"].values()), state

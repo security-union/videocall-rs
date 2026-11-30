@@ -128,6 +128,11 @@ impl VideoEncoder {
         Encodable::update_bitrate_kbps(&mut self.inner, bitrate)
     }
 
+    /// Makes the next encoded frame a keyframe (a peer asked for one).
+    pub fn force_keyframe(&mut self) {
+        self.inner.force_keyframe();
+    }
+
     pub fn encode(&mut self, pts: i64, data: &[u8]) -> anyhow::Result<Frames<'_>> {
         self.pending = Encodable::encode(&mut self.inner, pts, data)?;
         Ok(Frames {

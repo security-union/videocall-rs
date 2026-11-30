@@ -5,6 +5,12 @@ on:
     paths:
       - 'videocall-cli/**'
       - 'videocall-types/**'
+      - 'videocall-core/**'
+      - 'videocall-codecs/**'
+      - 'videocall-rate-control/**'
+      - 'neteq/**'
+      - 'videocall-meeting-client/**'
+      - 'videocall-meeting-types/**'
       - 'protobuf/**'
 
 jobs:

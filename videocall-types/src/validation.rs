@@ -652,6 +652,16 @@ fn skeleton_key(name: &str, case: fn(&str) -> String) -> String {
         .collect()
 }
 
+/// The three keys [`is_lookalike`] compares: the skeleton key of `name` as
+/// written, lowercased and uppercased. Two names are lookalikes when they hold
+/// the same non-empty key at the same position; an empty key (a name with no
+/// letter or digit) matches nothing. Callers grouping many names should hash on
+/// these keys instead of calling [`is_lookalike`] pairwise.
+pub fn lookalike_keys(name: &str) -> [String; 3] {
+    let cases: [fn(&str) -> String; 3] = [str::to_owned, str::to_lowercase, str::to_uppercase];
+    cases.map(|case| skeleton_key(name, case))
+}
+
 /// `true` when a reader could take one name for the other: their skeleton keys are
 /// equal with both names as written, both lowercased, or both uppercased. Case is
 /// changed before the skeleton is taken, never after, so `Ian` and `Lan` stay apart
@@ -661,11 +671,10 @@ fn skeleton_key(name: &str, case: fn(&str) -> String) -> String {
 /// The work grows with the input, so pass only bounded strings (a validated name or
 /// a database value).
 pub fn is_lookalike(a: &str, b: &str) -> bool {
-    let cases: [fn(&str) -> String; 3] = [str::to_owned, str::to_lowercase, str::to_uppercase];
-    cases.into_iter().any(|case| {
-        let left = skeleton_key(a, case);
-        !left.is_empty() && left == skeleton_key(b, case)
-    })
+    let (left, right) = (lookalike_keys(a), lookalike_keys(b));
+    left.iter()
+        .zip(&right)
+        .any(|(left, right)| !left.is_empty() && left == right)
 }
 
 /// Returns `true` iff the supplied string is non-empty and contains only

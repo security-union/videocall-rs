@@ -1,0 +1,1 @@
+bot/assets/**/*.gif filter=lfs diff=lfs merge=lfs -text

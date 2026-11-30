@@ -24,7 +24,7 @@ pub mod store;
 mod tests;
 
 use std::future::Future;
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ use videocall_meeting_types::device::{
 use crate::cli_args::{AuthCommand, LoginArgs};
 use crate::constants::{env_lookup, COMPUTERNAME, HOSTNAME};
 use loopback::{LoopbackError, LoopbackServer, LOGIN_TIMEOUT};
-use store::{Store, StoreError, StoredDevice};
+use store::{ConfigDir, KeyStore, Keychain, Store, StoreError, StoredDevice};
 
 pub const DEFAULT_API_URL: &str = "https://api.videocall.rs";
 
@@ -203,8 +203,11 @@ fn exchange_error(error: ApiError) -> AuthError {
     AuthError::Login(message)
 }
 
+// A log line, not a print: `meeting join` owns the terminal when this fires.
 static CLOCK: Clock = Clock::new(|offset| {
-    eprintln!("warning: this machine's clock is {offset:+} s off the server's; using the server's time. Fix NTP.");
+    tracing::warn!(
+        "this machine's clock is {offset:+} s off the server's; using the server's time. Fix NTP."
+    );
 });
 
 type ShowUrl = dyn Fn(&str, bool) -> bool + Send + Sync;
@@ -238,7 +241,15 @@ impl Ctx {
             }),
         }
     }
+}
 
+/// Network or stored text as printed: control characters and escapes
+/// removed, length bounded (generously: ids and fingerprints fit).
+pub(crate) fn clean(text: &str) -> String {
+    crate::call::tui::text::sanitize(text, 128)
+}
+
+impl Ctx {
     /// Already revoked counts as done.
     async fn revoke(&self, device: &StoredDevice) -> Result<(), AuthError> {
         let session = Credentials::new(device, self)?.0;
@@ -247,17 +258,147 @@ impl Ctx {
 }
 
 pub async fn run(command: &AuthCommand) -> anyhow::Result<()> {
-    let ctx = Ctx::new(Store::open_default()?);
     match command {
-        AuthCommand::Login(args) => login(&ctx, args).await?,
-        AuthCommand::Logout(args) => logout(&ctx, &ApiOrigin::from_url(&args.api_url)?).await?,
+        AuthCommand::Login(args) => {
+            let can_ask = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let chosen = login_store(
+                &ConfigDir::locate()?,
+                args.key_store,
+                can_ask,
+                &mut ask_stdin,
+                store::os_keychain(),
+            )?;
+            login(&Ctx::new(chosen.store.clone()), args).await?;
+            chosen.remember()?;
+        }
+        AuthCommand::Logout(args) => {
+            let ctx = Ctx::new(Store::open_configured()?);
+            logout(&ctx, &ApiOrigin::from_url(&args.api_url)?).await?;
+        }
         AuthCommand::Status(args) => {
+            let ctx = Ctx::new(Store::open_configured()?);
             if !status(&ctx, &ApiOrigin::from_url(&args.api_url)?).await? {
                 std::process::exit(1);
             }
         }
     }
     Ok(())
+}
+
+/// One answer to the key store question, from stdin. The question goes
+/// to stderr.
+fn ask_stdin(question: &str) -> std::io::Result<String> {
+    eprint!("{question}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line)
+}
+
+/// The question `auth login` asks when no key store is configured.
+pub(crate) fn key_store_question(config: &ConfigDir) -> String {
+    format!(
+        "Where should this machine's key be kept? [f]ile in {} (default) or the OS [k]eychain: ",
+        config.dir().display()
+    )
+}
+
+/// Asks until the answer is file (`f`, `file`, or Enter) or keychain
+/// (`k`, `keychain`). End of input counts as Enter.
+pub(crate) fn ask_key_store(
+    question: &str,
+    ask: &mut dyn FnMut(&str) -> std::io::Result<String>,
+) -> std::io::Result<KeyStore> {
+    loop {
+        match ask(question)?.trim().to_ascii_lowercase().as_str() {
+            "" | "f" | "file" => return Ok(KeyStore::File),
+            "k" | "keychain" => return Ok(KeyStore::Keychain),
+            _ => eprintln!("Please answer f (file) or k (keychain)."),
+        }
+    }
+}
+
+/// The store `auth login` uses, and the choice to remember once the
+/// login succeeded.
+pub(crate) struct LoginStore {
+    pub store: Store,
+    /// `None` when the saved choice is used as is.
+    choice: Option<KeyStoreChoice>,
+}
+
+struct KeyStoreChoice {
+    config: ConfigDir,
+    kind: KeyStore,
+    /// The readable saved choice this one replaces.
+    previous: Option<KeyStore>,
+}
+
+/// Printed when a login switches the saved choice from the keychain to
+/// the file: the keychain is not called, so its key is not revoked.
+pub(crate) const KEYCHAIN_KEY_STAYS_VALID: &str = "warning: the key this machine kept in the OS \
+     keychain stays valid until it is revoked; revoke it on the devices page (an `auth logout` \
+     before switching would have revoked it from here).";
+
+impl LoginStore {
+    /// Writes the choice to the config file, after a successful login, so
+    /// a failed one leaves the file as it was. Returns the lines printed.
+    pub(crate) fn remember(&self) -> Result<Vec<String>, StoreError> {
+        let Some(choice) = &self.choice else {
+            return Ok(Vec::new());
+        };
+        let path = choice.config.write_key_store(choice.kind)?;
+        let saved = format!("Key store: {}, saved to {}.", choice.kind, path.display());
+        println!("{saved}");
+        let mut lines = vec![saved];
+        if choice.previous == Some(KeyStore::Keychain) && choice.kind == KeyStore::File {
+            eprintln!("{KEYCHAIN_KEY_STAYS_VALID}");
+            lines.push(KEYCHAIN_KEY_STAYS_VALID.to_string());
+        }
+        Ok(lines)
+    }
+}
+
+/// The store `auth login` uses: `--key-store` wins and replaces the saved
+/// choice; else a saved choice is used as is; else the user is asked (on a
+/// terminal, where there is a keychain) or it is the file. A new choice is
+/// written by [`LoginStore::remember`].
+pub(crate) fn login_store(
+    config: &ConfigDir,
+    flag: Option<KeyStore>,
+    can_ask: bool,
+    ask: &mut dyn FnMut(&str) -> std::io::Result<String>,
+    keychain: Option<Arc<dyn Keychain>>,
+) -> Result<LoginStore, AuthError> {
+    let previous = match flag {
+        // A broken config is replaced by the flag.
+        Some(_) => config.read_key_store().ok().flatten(),
+        None => config.read_key_store()?,
+    };
+    if let (None, Some(kind)) = (flag, previous) {
+        let from = format!(
+            "key_store = \"{kind}\" in {}",
+            config.config_path().display()
+        );
+        let store = config.store(kind, true, &from, keychain)?;
+        return Ok(LoginStore {
+            store,
+            choice: None,
+        });
+    }
+    let kind = match flag {
+        Some(kind) => kind,
+        None if can_ask && keychain.is_some() => ask_key_store(&key_store_question(config), ask)?,
+        None => KeyStore::File,
+    };
+    let store = config.store(kind, true, &format!("--key-store {kind}"), keychain)?;
+    Ok(LoginStore {
+        store,
+        choice: Some(KeyStoreChoice {
+            config: config.clone(),
+            kind,
+            previous,
+        }),
+    })
 }
 
 async fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), AuthError> {
@@ -345,10 +486,13 @@ pub(crate) async fn login_with(
         )));
     }
 
-    let previous = ctx.store.load(api.as_str()).unwrap_or_else(|e| {
-        eprintln!("warning: couldn't read this machine's previous key ({e}); replacing it.");
-        None
-    });
+    let previous = ctx.store.stored_keys(api.as_str());
+    for (location, e) in &previous.unreadable {
+        eprintln!(
+            "warning: couldn't read this machine's previous key in {location} ({e}), so it can't be \
+             revoked from here; replacing it. Revoke the old device on the devices page."
+        );
+    }
     let device = StoredDevice {
         origin: api.as_str().into(),
         device_id: registered.device_id,
@@ -368,52 +512,81 @@ pub(crate) async fn login_with(
             return Err(e.into());
         }
     };
-    if let Some((old, _)) = previous.filter(|(old, _)| old.device_id != device.device_id) {
+    let replaced = previous.devices.into_iter().map(|(old, _)| old);
+    for old in replaced.filter(|old| old.device_id != device.device_id) {
         if let Err(e) = ctx.revoke(&old).await {
             eprintln!("warning: couldn't revoke this machine's previous key ({e}); revoke {} on the devices page.", old.name);
         }
     }
     println!(
         "Logged in as {} ({}). Device {} [{}], key stored in {location}.",
-        device.user_name, device.user_id, device.name, device.fingerprint
+        clean(&device.user_name),
+        clean(&device.user_id),
+        clean(&device.name),
+        clean(&device.fingerprint)
     );
     Ok(())
 }
 
-/// `auth logout`: revoke on the server (best effort), always delete locally.
-pub(crate) async fn logout(ctx: &Ctx, api: &ApiOrigin) -> Result<(), AuthError> {
-    match ctx.store.load(api.as_str()) {
-        Ok(None) => {
-            println!("No key for {} on this machine.", api.as_str());
-            return Ok(());
+/// `auth logout`: revoke every stored key on the server (best effort),
+/// always delete locally. Returns the last line it prints.
+pub(crate) async fn logout(ctx: &Ctx, api: &ApiOrigin) -> Result<String, AuthError> {
+    let found = ctx.store.stored_keys(api.as_str());
+    if found.is_empty() {
+        let message = format!(
+            "No key for {} in {}.",
+            api.as_str(),
+            ctx.store.describe(api.as_str())
+        );
+        println!("{message}");
+        return Ok(message);
+    }
+    let mut locations = Vec::new();
+    for (device, location) in found.devices {
+        if let Err(e) = ctx.revoke(&device).await {
+            eprintln!(
+                "warning: couldn't revoke {} on the server ({e}); deleting the key anyway. Remove it on \
+                 the devices page.",
+                device.name
+            );
         }
-        Ok(Some((device, _))) => {
-            if let Err(e) = ctx.revoke(&device).await {
-                eprintln!(
-                    "warning: couldn't revoke this machine on the server ({e}); deleting the key anyway. Remove {} on \
-                     the devices page.",
-                    device.name
-                );
-            }
-        }
-        Err(e) => eprintln!("warning: couldn't read the stored key ({e}); deleting it."),
+        locations.push(location);
+    }
+    for (location, e) in found.unreadable {
+        eprintln!(
+            "warning: couldn't read the key in {location} ({e}), so it can't be revoked from here; \
+             deleting it. Revoke this machine's device on the devices page."
+        );
+        locations.push(location);
     }
     ctx.store.remove(api.as_str())?;
-    println!(
-        "Logged out of {}; deleted this machine's key.",
-        api.as_str()
+    locations.dedup();
+    let places: Vec<String> = locations.iter().map(ToString::to_string).collect();
+    let message = format!(
+        "Logged out of {}; deleted this machine's key from {}.",
+        api.as_str(),
+        places.join(" and ")
     );
-    Ok(())
+    println!("{message}");
+    Ok(message)
 }
 
 pub(crate) async fn status(ctx: &Ctx, api: &ApiOrigin) -> Result<bool, AuthError> {
     println!("{}", api.as_str());
+    println!("  Key store:    {}", ctx.store.describe_kind());
     let Some((device, location)) = ctx.store.load(api.as_str())? else {
-        println!("  Not logged in. Run `videocall-cli auth login`.");
+        println!(
+            "  Not logged in (no key in {}). Run `videocall-cli auth login`.",
+            ctx.store.describe(api.as_str())
+        );
         return Ok(false);
     };
-    println!("  Device:       {} ({})", device.name, device.device_id);
-    println!("  Fingerprint:  {}", device.fingerprint);
+    println!(
+        "  Device:       {} ({})",
+        clean(&device.name),
+        clean(&device.device_id)
+    );
+    println!("  Fingerprint:  {}", clean(&device.fingerprint));
     println!("  Key:          {location}");
     let creds = Credentials::new(&device, ctx)?;
     match creds
@@ -423,7 +596,11 @@ pub(crate) async fn status(ctx: &Ctx, api: &ApiOrigin) -> Result<bool, AuthError
         Ok(me) => {
             let days = |at: i64| (at - ctx.clock.now()).max(0) / 86_400;
             println!("  Status:       valid");
-            println!("  User:         {} ({})", me.user_name, me.user_id);
+            println!(
+                "  User:         {} ({})",
+                clean(&me.user_name),
+                clean(&me.user_id)
+            );
             println!(
                 "  Expires:      in {} days if unused, {} days at most",
                 days(me.idle_expires_at),

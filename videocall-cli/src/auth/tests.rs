@@ -226,7 +226,7 @@ fn ctx_with(
     pasted: &'static str,
 ) -> Ctx {
     Ctx {
-        store: Store::with_dir(tmp.path().join("videocall"), false),
+        store: Store::with_dir(tmp.path().join("videocall")),
         http: reqwest::Client::new(),
         clock: Box::leak(Box::new(Clock::new(|_| {}))),
         show_url: Arc::new(open),
@@ -303,8 +303,11 @@ async fn logout_deletes_locally_even_if_the_server_refuses_or_is_gone() {
     let gone = origin(&format!("http://127.0.0.1:{port}")).unwrap();
     for api in [&server.api, &gone] {
         save_device(&ctx, api, OLD_ID);
-        logout(&ctx, api).await.unwrap();
+        let message = logout(&ctx, api).await.unwrap();
+        assert!(message.starts_with("Logged out of"), "{message}");
         assert!(ctx.store.load(api.as_str()).unwrap().is_none());
+        let again = logout(&ctx, api).await.unwrap();
+        assert!(again.starts_with("No key for"), "{again}");
     }
     assert_eq!(
         server.find("DELETE").unwrap().1.kid.as_deref(),
@@ -458,7 +461,7 @@ async fn a_failed_login_saves_and_revokes_nothing() {
         let old = save_device(&ctx, &server.api, OLD_ID);
         if broken_store {
             std::fs::write(tmp.path().join("file"), b"").unwrap();
-            ctx.store = Store::with_dir(tmp.path().join("file").join("videocall"), false);
+            ctx.store = Store::with_dir(tmp.path().join("file").join("videocall"));
         }
 
         let err = login_with(&ctx, &server.api, "n", true).await.unwrap_err();
@@ -477,4 +480,545 @@ async fn a_failed_login_saves_and_revokes_nothing() {
             );
         }
     }
+}
+
+// Keychain doubles and the key store choice.
+
+const FILE_ID: &str = "fIlEdEvIcE0123456789abc";
+
+/// A keychain in memory.
+#[derive(Default)]
+struct FakeKeychain {
+    items: Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl FakeKeychain {
+    fn has(&self, account: &str) -> bool {
+        self.items.lock().unwrap().contains_key(account)
+    }
+}
+
+impl store::Keychain for FakeKeychain {
+    fn get(&self, account: &str) -> Result<Option<String>, StoreError> {
+        Ok(self.items.lock().unwrap().get(account).cloned())
+    }
+
+    fn set(&self, account: &str, value: &str) -> Result<(), StoreError> {
+        self.items
+            .lock()
+            .unwrap()
+            .insert(account.into(), value.into());
+        Ok(())
+    }
+
+    fn delete(&self, account: &str) -> Result<(), StoreError> {
+        self.items.lock().unwrap().remove(account);
+        Ok(())
+    }
+}
+
+/// A keychain that fails the test on any call, and counts them in case a
+/// panic is caught somewhere.
+#[derive(Default)]
+struct ForbiddenKeychain {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ForbiddenKeychain {
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn called(&self, method: &str) -> ! {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("file mode called Keychain::{method}");
+    }
+}
+
+impl store::Keychain for ForbiddenKeychain {
+    fn get(&self, _: &str) -> Result<Option<String>, StoreError> {
+        self.called("get")
+    }
+
+    fn set(&self, _: &str, _: &str) -> Result<(), StoreError> {
+        self.called("set")
+    }
+
+    fn delete(&self, _: &str) -> Result<(), StoreError> {
+        self.called("delete")
+    }
+}
+
+fn as_keychain<K: store::Keychain + 'static>(
+    keychain: &Arc<K>,
+) -> Option<Arc<dyn store::Keychain>> {
+    Some(keychain.clone() as Arc<dyn store::Keychain>)
+}
+
+/// A config directory opened the way `ConfigDir::locate` does: `dir` as
+/// `VIDEOCALL_CONFIG_DIR`, or `<tmp>/home/.videocall` when `None`.
+fn config_dir(tmp: &tempfile::TempDir, dir: Option<std::path::PathBuf>) -> ConfigDir {
+    let env = move |key: &str| match key {
+        store::CONFIG_DIR_ENV => dir.as_ref().map(|d| d.display().to_string()),
+        _ => None,
+    };
+    ConfigDir::from_env(env, Some(tmp.path().join("home"))).unwrap()
+}
+
+fn ctx_over(tmp: &tempfile::TempDir, store: Store) -> Ctx {
+    let mut ctx = ctx_with(tmp, |_, _| false, "pasted-code");
+    ctx.store = store;
+    ctx
+}
+
+/// A keychain-mode context in `dir` (see [`config_dir`]).
+fn keychain_mode(
+    tmp: &tempfile::TempDir,
+    keychain: &Arc<FakeKeychain>,
+    dir: Option<std::path::PathBuf>,
+) -> Ctx {
+    let store = config_dir(tmp, dir)
+        .store(KeyStore::Keychain, true, "test", as_keychain(keychain))
+        .unwrap();
+    ctx_over(tmp, store)
+}
+
+fn revoked_kids(server: &Mock) -> Vec<String> {
+    server
+        .seen()
+        .into_iter()
+        .filter(|seen| seen.method == "DELETE")
+        .filter_map(|seen| seen.kid)
+        .collect()
+}
+
+/// File mode makes no keychain call in `login` (both ways of choosing
+/// it), `status`, a credential load, or `logout`.
+#[tokio::test]
+async fn file_mode_never_calls_the_keychain() {
+    let server = login_server("pasted-code", false).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(ForbiddenKeychain::default());
+    let config = config_dir(&tmp, None);
+    let mut never_asked = |_: &str| -> std::io::Result<String> { panic!("asked") };
+
+    // Chosen with the flag, then remembered.
+    let chosen = login_store(
+        &config,
+        Some(KeyStore::File),
+        true,
+        &mut never_asked,
+        as_keychain(&keychain),
+    )
+    .unwrap();
+    let ctx = ctx_over(&tmp, chosen.store.clone());
+    login_with(&ctx, &server.api, "Garage Pi", true)
+        .await
+        .unwrap();
+    chosen.remember().unwrap();
+    let chosen = login_store(
+        &config,
+        None,
+        true,
+        &mut never_asked,
+        as_keychain(&keychain),
+    )
+    .unwrap();
+    let ctx = ctx_over(&tmp, chosen.store.clone());
+    login_with(&ctx, &server.api, "Garage Pi", true)
+        .await
+        .unwrap();
+    assert!(
+        chosen.remember().unwrap().is_empty(),
+        "the saved choice stays"
+    );
+
+    let ctx = ctx_over(&tmp, config.open(as_keychain(&keychain)).unwrap());
+    assert!(
+        !status(&ctx, &server.api).await.unwrap(),
+        "the mock has no /me"
+    );
+    Credentials::load(ctx.store.clone(), server.api.clone())
+        .await
+        .unwrap();
+    let message = logout(&ctx, &server.api).await.unwrap();
+    assert!(message.starts_with("Logged out of"), "{message}");
+    assert!(!message.contains("keychain"), "{message}");
+
+    // With no config at all (a command before any login), still file.
+    std::fs::remove_file(config.config_path()).unwrap();
+    let ctx = ctx_over(&tmp, config.open(as_keychain(&keychain)).unwrap());
+    save_device(&ctx, &server.api, FILE_ID);
+    status(&ctx, &server.api).await.unwrap();
+    logout(&ctx, &server.api).await.unwrap();
+
+    assert_eq!(keychain.calls(), 0);
+}
+
+/// The first `auth login` with no config: the flag, the question, or the
+/// file default, and the choice is written.
+#[test]
+fn first_login_chooses_and_remembers_the_key_store() {
+    let keychain = Arc::new(FakeKeychain::default());
+    let first = |flag, can_ask, answers: &[&'static str], keychain| {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config_dir(&tmp, Some(tmp.path().join("cfg")));
+        let mut answers = answers.iter();
+        let mut asked = Vec::new();
+        let mut ask = |question: &str| {
+            asked.push(question.to_string());
+            Ok(answers.next().expect("asked too often").to_string())
+        };
+        let chosen = login_store(&config, flag, can_ask, &mut ask, keychain).unwrap();
+        assert_eq!(
+            config.read_key_store().unwrap(),
+            None,
+            "not before the login"
+        );
+        let lines = chosen.remember().unwrap();
+        let kind = chosen.store.kind();
+        assert_eq!(config.read_key_store().unwrap(), Some(kind));
+        assert_eq!(lines.len(), 1, "no warning on a first login: {lines:?}");
+        (kind, asked.len(), tmp)
+    };
+    let chain = || as_keychain(&keychain);
+    let (kind, asked, _) = first(Some(KeyStore::Keychain), true, &[], chain());
+    assert_eq!((kind, asked), (KeyStore::Keychain, 0), "the flag");
+    let (kind, asked, _) = first(None, false, &[], chain());
+    assert_eq!((kind, asked), (KeyStore::File, 0), "no terminal");
+    let (kind, asked, _) = first(None, true, &[], None);
+    assert_eq!((kind, asked), (KeyStore::File, 0), "no keychain here");
+    let (kind, asked, _) = first(None, true, &["k\n"], chain());
+    assert_eq!((kind, asked), (KeyStore::Keychain, 1));
+    let (kind, asked, _) = first(None, true, &["\n"], chain());
+    assert_eq!((kind, asked), (KeyStore::File, 1), "Enter is file");
+    let (kind, asked, _) = first(None, true, &[""], chain());
+    assert_eq!((kind, asked), (KeyStore::File, 1), "end of input is file");
+    let (kind, asked, _) = first(None, true, &["maybe\n", " Keychain \n"], chain());
+    assert_eq!((kind, asked), (KeyStore::Keychain, 2), "asked again");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config = config_dir(&tmp, None);
+    let question = key_store_question(&config);
+    assert_eq!(
+        question,
+        format!(
+            "Where should this machine's key be kept? [f]ile in {} (default) or the OS \
+             [k]eychain: ",
+            tmp.path().join("home").join(".videocall").display()
+        )
+    );
+}
+
+/// A saved choice is used without asking; `--key-store` replaces it,
+/// even a broken one, and only a switch from the keychain to the file
+/// warns that the keychain's key stays valid.
+#[test]
+fn the_flag_overrides_and_rewrites_a_saved_choice() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(FakeKeychain::default());
+    let config = config_dir(&tmp, None);
+    let mut never_asked = |_: &str| -> std::io::Result<String> { panic!("asked") };
+    let mut login = |flag, keychain: Option<Arc<dyn store::Keychain>>| {
+        let chosen = login_store(&config, flag, true, &mut never_asked, keychain)?;
+        let lines = chosen.remember()?;
+        Ok::<_, AuthError>((chosen.store.kind(), lines))
+    };
+    let chain = || as_keychain(&keychain);
+    config.write_key_store(KeyStore::Keychain).unwrap();
+
+    let (kind, lines) = login(None, chain()).unwrap();
+    assert_eq!(kind, KeyStore::Keychain);
+    assert!(lines.is_empty(), "nothing rewritten: {lines:?}");
+
+    let (kind, lines) = login(Some(KeyStore::File), chain()).unwrap();
+    assert_eq!(kind, KeyStore::File);
+    assert_eq!(config.read_key_store().unwrap(), Some(KeyStore::File));
+    assert_eq!(lines[1..], [KEYCHAIN_KEY_STAYS_VALID.to_string()]);
+
+    let (_, lines) = login(Some(KeyStore::File), chain()).unwrap();
+    assert_eq!(lines.len(), 1, "file to file: {lines:?}");
+
+    std::fs::write(config.config_path(), "version = 9\n").unwrap();
+    assert!(login(None, None).is_err());
+    let (kind, lines) = login(Some(KeyStore::File), None).unwrap();
+    assert_eq!(kind, KeyStore::File);
+    assert_eq!(lines.len(), 1, "an unreadable choice is not the keychain");
+    assert_eq!(config.read_key_store().unwrap(), Some(KeyStore::File));
+
+    // Keychain asked for where there is none: an error, and no config change.
+    let err = login(Some(KeyStore::Keychain), None).unwrap_err();
+    assert!(err.to_string().contains("--key-store keychain"), "{err}");
+    assert_eq!(config.read_key_store().unwrap(), Some(KeyStore::File));
+}
+
+/// A login that fails leaves the config as it was, absent or not, for a
+/// choice from the flag or from the question; one that succeeds writes it.
+#[tokio::test]
+async fn only_a_successful_login_remembers_the_choice() {
+    let server = login_server("pasted-code", false).await;
+    let keychain = Arc::new(FakeKeychain::default());
+    for (flag, answer, saved) in [
+        (Some(KeyStore::Keychain), "", None),
+        (None, "k\n", None),
+        (Some(KeyStore::Keychain), "", Some(KeyStore::File)),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config_dir(&tmp, None);
+        if let Some(kind) = saved {
+            config.write_key_store(kind).unwrap();
+        }
+        let mut ask = |_: &str| Ok(answer.to_string());
+        let mut login = |pasted| {
+            let chosen =
+                login_store(&config, flag, true, &mut ask, as_keychain(&keychain)).unwrap();
+            let mut ctx = ctx_with(&tmp, |_, _| false, pasted);
+            ctx.store = chosen.store.clone();
+            (chosen, ctx)
+        };
+
+        let (_, ctx) = login("wrong-code");
+        assert!(login_with(&ctx, &server.api, "n", true).await.is_err());
+        assert_eq!(
+            config.read_key_store().unwrap(),
+            saved,
+            "{flag:?} {answer:?}"
+        );
+
+        let (chosen, ctx) = login("pasted-code");
+        login_with(&ctx, &server.api, "n", true).await.unwrap();
+        chosen.remember().unwrap();
+        assert_eq!(
+            config.read_key_store().unwrap(),
+            Some(KeyStore::Keychain),
+            "{flag:?} {answer:?}"
+        );
+    }
+}
+
+/// Keychain mode uses a key file it finds (the keychain's fallback, or a
+/// key saved in file mode) without a keychain call, and the next login
+/// moves the key into the keychain, revoking the file's device.
+#[tokio::test]
+async fn keychain_mode_uses_then_replaces_a_key_file() {
+    let server = login_server("pasted-code", false).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = config_dir(&tmp, None);
+    let file_ctx = ctx_over(&tmp, config.open(None).unwrap());
+    save_device(&file_ctx, &server.api, FILE_ID);
+
+    let forbidden = Arc::new(ForbiddenKeychain::default());
+    let store = config
+        .store(KeyStore::Keychain, true, "test", as_keychain(&forbidden))
+        .unwrap();
+    let (device, location) = store.load(server.api.as_str()).unwrap().unwrap();
+    assert_eq!(device.device_id, FILE_ID);
+    assert_eq!(
+        location,
+        store::Location::File(store.path(server.api.as_str()))
+    );
+    assert_eq!(forbidden.calls(), 0);
+
+    let keychain = Arc::new(FakeKeychain::default());
+    let ctx = keychain_mode(&tmp, &keychain, None);
+    login_with(&ctx, &server.api, "Garage Pi", true)
+        .await
+        .unwrap();
+    let (device, location) = ctx.store.load(server.api.as_str()).unwrap().unwrap();
+    assert_eq!(
+        (device.device_id.as_str(), location),
+        (NEW_ID, store::Location::Keychain)
+    );
+    assert!(!ctx.store.path(server.api.as_str()).exists());
+    assert_eq!(revoked_kids(&server), vec![FILE_ID.to_string()]);
+}
+
+/// Keychain-mode logout with a key file and an older keychain item for
+/// different devices revokes and deletes both.
+#[tokio::test]
+async fn a_keychain_mode_logout_revokes_and_deletes_both_keys() {
+    let server = mock(0, |_, _| (204, Value::Null)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(FakeKeychain::default());
+    let ctx = keychain_mode(&tmp, &keychain, None);
+    save_device(&ctx, &server.api, OLD_ID);
+    assert!(keychain.has(server.api.as_str()));
+    save_device(
+        &ctx_over(&tmp, config_dir(&tmp, None).open(None).unwrap()),
+        &server.api,
+        FILE_ID,
+    );
+
+    let message = logout(&ctx, &server.api).await.unwrap();
+
+    let mut kids = revoked_kids(&server);
+    kids.sort();
+    assert_eq!(kids, vec![FILE_ID.to_string(), OLD_ID.to_string()]);
+    assert!(ctx.store.load(server.api.as_str()).unwrap().is_none());
+    assert!(!keychain.has(server.api.as_str()));
+    assert!(message.contains(" and the OS keychain"), "{message}");
+}
+
+/// A key file other users can access is refused for use but still
+/// revoked by `logout` and by a fresh `login` before it goes.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_insecure_key_file_is_revoked_before_it_is_replaced_or_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let loosen = |ctx: &Ctx, api: &ApiOrigin| {
+        let path = ctx.store.path(api.as_str());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            ctx.store.load(api.as_str()),
+            Err(StoreError::Insecure(..))
+        ));
+    };
+
+    let server = login_server("pasted-code", false).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = ctx_with(&tmp, |_, _| false, "pasted-code");
+    save_device(&ctx, &server.api, OLD_ID);
+    loosen(&ctx, &server.api);
+    login_with(&ctx, &server.api, "Garage Pi", true)
+        .await
+        .unwrap();
+    assert_eq!(revoked_kids(&server), vec![OLD_ID.to_string()]);
+    let (device, _) = ctx.store.load(server.api.as_str()).unwrap().unwrap();
+    assert_eq!(device.device_id, NEW_ID);
+
+    let server = mock(0, |_, _| (204, Value::Null)).await;
+    save_device(&ctx, &server.api, FILE_ID);
+    loosen(&ctx, &server.api);
+    logout(&ctx, &server.api).await.unwrap();
+    assert_eq!(revoked_kids(&server), vec![FILE_ID.to_string()]);
+    assert!(!ctx.store.path(server.api.as_str()).exists());
+}
+
+/// A key that cannot be read is deleted with nothing revoked (the user is
+/// told to use the devices page).
+#[tokio::test]
+async fn a_corrupt_key_is_deleted_without_a_revoke() {
+    let server = mock(0, |_, _| (204, Value::Null)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = ctx_with(&tmp, |_, _| false, "");
+    save_device(&ctx, &server.api, OLD_ID);
+    std::fs::write(ctx.store.path(server.api.as_str()), "broken").unwrap();
+
+    let message = logout(&ctx, &server.api).await.unwrap();
+
+    assert!(revoked_kids(&server).is_empty());
+    assert!(!ctx.store.path(server.api.as_str()).exists());
+    assert!(message.starts_with("Logged out of"), "{message}");
+}
+
+// Keychain mode: a config directory is a profile.
+
+fn accounts(keychain: &FakeKeychain) -> Vec<String> {
+    let mut accounts: Vec<String> = keychain.items.lock().unwrap().keys().cloned().collect();
+    accounts.sort();
+    accounts
+}
+
+fn item(keychain: &FakeKeychain, account: &str) -> Option<String> {
+    keychain.items.lock().unwrap().get(account).cloned()
+}
+
+#[test]
+fn only_a_set_config_dir_counts_as_overridden() {
+    let with = |value: Option<&'static str>| {
+        store::config_dir_overridden(move |k| {
+            assert_eq!(k, store::CONFIG_DIR_ENV);
+            value.map(String::from)
+        })
+    };
+    assert!(with(Some("/somewhere")));
+    assert!(!with(Some("")));
+    assert!(!with(None));
+}
+
+/// With `VIDEOCALL_CONFIG_DIR` set, keychain-mode login and logout use the
+/// directory's own account, `<origin>#<absolute dir>`, and never read,
+/// overwrite, revoke or delete the default profile's key.
+#[tokio::test]
+async fn an_overridden_dir_keychain_login_and_logout_touch_only_its_own_account() {
+    let server = login_server("pasted-code", false).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(FakeKeychain::default());
+    save_device(&keychain_mode(&tmp, &keychain, None), &server.api, OLD_ID);
+    let default_item = item(&keychain, server.api.as_str());
+    assert!(default_item.is_some());
+    let profile = tmp.path().join("profile-a");
+    let ctx = keychain_mode(&tmp, &keychain, Some(profile.clone()));
+
+    login_with(&ctx, &server.api, "Garage Pi", true)
+        .await
+        .unwrap();
+
+    let scoped = format!(
+        "{}#{}",
+        server.api.as_str(),
+        std::path::absolute(&profile).unwrap().display()
+    );
+    assert_eq!(
+        accounts(&keychain),
+        vec![server.api.as_str().to_string(), scoped.clone()]
+    );
+    assert_eq!(item(&keychain, server.api.as_str()), default_item);
+    assert!(
+        revoked_kids(&server).is_empty(),
+        "the default key stays valid"
+    );
+    let (device, location) = ctx.store.load(server.api.as_str()).unwrap().unwrap();
+    assert_eq!(device.device_id, NEW_ID);
+    assert_eq!(location, store::Location::Keychain);
+
+    let message = logout(&ctx, &server.api).await.unwrap();
+    assert_eq!(revoked_kids(&server), vec![NEW_ID.to_string()]);
+    assert_eq!(accounts(&keychain), vec![server.api.as_str().to_string()]);
+    assert_eq!(item(&keychain, server.api.as_str()), default_item);
+    assert!(message.contains("deleted this machine's key"), "{message}");
+}
+
+/// The default directory keeps the bare origin as its account.
+#[tokio::test]
+async fn the_default_dir_keychain_account_is_the_origin() {
+    let server = login_server("pasted-code", false).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(FakeKeychain::default());
+    let ctx = keychain_mode(&tmp, &keychain, None);
+    save_device(&ctx, &server.api, OLD_ID);
+
+    login_with(&ctx, &server.api, "Garage Pi", true)
+        .await
+        .unwrap();
+
+    assert_eq!(accounts(&keychain), vec![server.api.as_str().to_string()]);
+    assert_eq!(revoked_kids(&server), vec![OLD_ID.to_string()]);
+}
+
+/// Two override directories are two profiles.
+#[tokio::test]
+async fn two_override_dirs_do_not_see_each_others_keys() {
+    let server = login_server("pasted-code", false).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(FakeKeychain::default());
+    let a = keychain_mode(&tmp, &keychain, Some(tmp.path().join("a")));
+    let b = keychain_mode(&tmp, &keychain, Some(tmp.path().join("b")));
+
+    login_with(&a, &server.api, "Garage Pi", true)
+        .await
+        .unwrap();
+
+    assert!(b.store.load(server.api.as_str()).unwrap().is_none());
+    let message = logout(&b, &server.api).await.unwrap();
+    assert!(message.starts_with("No key for"), "{message}");
+    assert!(revoked_kids(&server).is_empty());
+    assert!(a.store.load(server.api.as_str()).unwrap().is_some());
+    assert_eq!(accounts(&keychain).len(), 1);
+}
+
+#[test]
+fn printed_network_text_is_sanitized() {
+    assert_eq!(clean("Eve\u{1b}]0;owned\u{7}\u{1b}[2J"), "Eve");
+    assert!(!clean("a\r\nb").chars().any(char::is_control));
 }

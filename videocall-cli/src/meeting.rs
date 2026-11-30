@@ -30,8 +30,13 @@ pub async fn run(command: &MeetingCommand) -> anyhow::Result<()> {
     let api = match command {
         MeetingCommand::Create(args) => &args.api,
         MeetingCommand::List(args) => &args.api,
+        // main.rs runs `join` itself: it needs the terminal and the camera.
+        MeetingCommand::Join(_) => anyhow::bail!("`meeting join` is not run here"),
     };
-    let creds = Credentials::load(Store::open_default()?, ApiOrigin::from_url(&api.api_url)?);
+    let creds = Credentials::load(
+        Store::open_configured()?,
+        ApiOrigin::from_url(&api.api_url)?,
+    );
     let creds = creds.await?;
     let output = match command {
         MeetingCommand::Create(args) => {
@@ -52,6 +57,7 @@ pub async fn run(command: &MeetingCommand) -> anyhow::Result<()> {
             let listed = creds.call(|c| async move { c.list_meetings(limit, offset).await });
             list_message(&listed.await.map_err(readable)?)
         }
+        MeetingCommand::Join(_) => return Ok(()),
     };
     println!("{output}");
     Ok(())
@@ -68,7 +74,9 @@ fn readable(error: AuthError) -> anyhow::Error {
 
 fn created_message(id: &str) -> String {
     format!(
-        "Created meeting {id}. Start it and stream to it with:\n\n    \
+        "Created meeting {id}. Join it from this terminal with:\n\n    \
+         videocall-cli meeting join --meeting-id {id}\n\n\
+         Or stream a camera to it with:\n\n    \
          videocall-cli stream --meeting-id {id} --video-device-index <INDEX>"
     )
 }
@@ -177,5 +185,6 @@ mod tests {
         assert_eq!(page(50, 0), "No meetings at offset 50; you have 45.");
         assert!(page(43, 2).ends_with("Showing 44-45 of 45."));
         assert!(created_message("abc").contains("stream --meeting-id abc --video-device-index"));
+        assert!(created_message("abc").contains("meeting join --meeting-id abc"));
     }
 }

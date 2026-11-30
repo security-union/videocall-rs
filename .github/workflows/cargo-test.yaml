@@ -15,6 +15,7 @@ on:
       - 'videocall-meeting-client/**'
       - 'videocall-cli/**'
       - 'videocall-core/**'
+      - 'videocall-codecs/**'
       - 'dbmate/**'
       - 'default.nix'
       - 'release.nix'
@@ -47,7 +48,7 @@ jobs:
   client-tests:
     name: cargo check-client
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 

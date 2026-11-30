@@ -16,6 +16,7 @@
  * conditions.
  */
 
+use crate::send_drops::DropLog;
 use protobuf::Message;
 use ropus::{Application as OpusApp, Channels as OpusChannels, Encoder as OpusEncoder};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,6 +139,7 @@ impl AudioProducer {
         );
 
         let mut audio_position = 0;
+        let mut drops = DropLog::new("audio", &user_id);
         let mut sequence = 0u64;
 
         loop {
@@ -187,7 +189,7 @@ impl AudioProducer {
                     // Send packet
                     let packet_data = packet_wrapper.write_to_bytes()?;
                     if let Err(e) = packet_sender.try_send(packet_data) {
-                        warn!("Failed to send audio packet for {}: {}", user_id, e);
+                        drops.record(&e);
                     }
 
                     sequence += 1;

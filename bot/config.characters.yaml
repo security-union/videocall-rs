@@ -1,0 +1,48 @@
+# Five characters in one meeting, each with its own name and looping GIF.
+# The GIFs live in Git LFS: run `git lfs pull` before starting the bot.
+# Set ROOM to put every character in another meeting without editing this file.
+
+ramp_up_delay_ms: 500
+server_url: "https://webtransport-us-east.webtransport.video"
+video_bitrate_kbps: 150
+
+clients:
+  - user_id: "link"
+    display_name: "Link"
+    meeting_id: "demo"
+    enable_audio: false
+    enable_video: true
+    video: "assets/characters/link.gif"
+    video_fps: 10
+
+  - user_id: "ganon"
+    display_name: "Ganon"
+    meeting_id: "demo"
+    enable_audio: false
+    enable_video: true
+    video: "assets/characters/ganon.gif"
+    video_fps: 10
+
+  - user_id: "zelda"
+    display_name: "Zelda"
+    meeting_id: "demo"
+    enable_audio: false
+    enable_video: true
+    video: "assets/characters/zelda.gif"
+    video_fps: 10
+
+  - user_id: "saria"
+    display_name: "Saria"
+    meeting_id: "demo"
+    enable_audio: false
+    enable_video: true
+    video: "assets/characters/saria.gif"
+    video_fps: 10
+
+  - user_id: "goron-king"
+    display_name: "Goron King"
+    meeting_id: "demo"
+    enable_audio: false
+    enable_video: true
+    video: "assets/characters/goron-king.gif"
+    video_fps: 10

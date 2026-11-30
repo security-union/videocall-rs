@@ -70,7 +70,11 @@ impl WebTransportClient {
             ClientBuilder::new().with_system_roots()?
         };
 
-        let token = signer.mint(&self.config.user_id, &self.config.meeting_id)?;
+        let token = signer.mint(
+            &self.config.user_id,
+            &self.config.meeting_id,
+            self.config.display_name(),
+        )?;
         let mut connection_url = Url::parse(&format!(
             "{}/lobby",
             server_url.as_str().trim_end_matches('/')

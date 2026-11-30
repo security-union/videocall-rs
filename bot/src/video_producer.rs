@@ -16,6 +16,8 @@
  * conditions.
  */
 
+use crate::gif_clip::GifClip;
+use crate::send_drops::DropLog;
 use crate::video_encoder::VideoEncoderBuilder;
 use image::imageops::FilterType;
 use image::{ImageBuffer, ImageReader, Rgb};
@@ -23,13 +25,48 @@ use protobuf::Message;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::Sender;
 use tracing::{debug, error, info, trace, warn};
 use videocall_types::protos::media_packet::media_packet::MediaType;
 use videocall_types::protos::media_packet::{MediaPacket, VideoCodec, VideoMetadata};
 use videocall_types::protos::packet_wrapper::packet_wrapper::PacketType;
 use videocall_types::protos::packet_wrapper::PacketWrapper;
+
+/// Width of every bot's video.
+pub const VIDEO_WIDTH: u32 = 1280;
+/// Height of every bot's video.
+pub const VIDEO_HEIGHT: u32 = 720;
+
+/// Where a bot's frames come from.
+pub enum VideoSource {
+    /// `output_120.jpg` to `output_124.jpg` in this directory, one per tick.
+    JpegSequence(String),
+    /// A decoded GIF, played at its own frame delays.
+    Clip(Arc<GifClip>),
+}
+
+/// Encoder settings for one bot.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoSettings {
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+/// The frames the encode loop reads from.
+enum Frames {
+    Cycle(Vec<Vec<u8>>),
+    Clip(Arc<GifClip>),
+}
+
+impl Frames {
+    fn at_tick(&self, tick: u64, fps: u32) -> &[u8] {
+        match self {
+            Frames::Cycle(frames) => &frames[(tick % frames.len() as u64) as usize],
+            Frames::Clip(clip) => clip.frame_at_tick(tick, fps),
+        }
+    }
+}
 
 pub struct VideoProducer {
     #[allow(dead_code)]
@@ -39,18 +76,22 @@ pub struct VideoProducer {
 }
 
 impl VideoProducer {
-    pub fn from_image_sequence(
+    /// Starts a thread that encodes `source` at `settings` and queues the
+    /// packets on `packet_sender`.
+    pub fn new(
         user_id: String,
-        image_dir: &str,
+        source: VideoSource,
+        settings: VideoSettings,
         packet_sender: Sender<Vec<u8>>,
     ) -> anyhow::Result<Self> {
         let quit = Arc::new(AtomicBool::new(false));
         let quit_clone = quit.clone();
         let user_id_clone = user_id.clone();
-        let image_dir = image_dir.to_string();
 
         let handle = thread::spawn(move || {
-            if let Err(e) = Self::video_loop(user_id_clone, &image_dir, packet_sender, quit_clone) {
+            if let Err(e) =
+                Self::video_loop(user_id_clone, source, settings, packet_sender, quit_clone)
+            {
                 error!("Video producer error: {}", e);
             }
         });
@@ -62,24 +103,7 @@ impl VideoProducer {
         })
     }
 
-    fn video_loop(
-        user_id: String,
-        image_dir: &str,
-        packet_sender: Sender<Vec<u8>>,
-        quit: Arc<AtomicBool>,
-    ) -> anyhow::Result<()> {
-        // Video configuration - targeting 30fps (~33ms packets)
-        let width = 1280u32;
-        let height = 720u32;
-        let framerate = 30u32;
-        let packet_interval = Duration::from_millis(1000 / framerate as u64);
-
-        info!(
-            "Video producer started for {} ({}x{} @ {}fps)",
-            user_id, width, height, framerate
-        );
-
-        // Load image sequence (using videocall-cli pattern)
+    fn load_jpeg_sequence(image_dir: &str) -> anyhow::Result<Vec<Vec<u8>>> {
         let mut frames = Vec::new();
         for i in 120..125 {
             let path = format!("{image_dir}/output_{i}.jpg");
@@ -90,10 +114,9 @@ impl VideoProducer {
                         .decode()?;
 
                     // Resize and convert to I420 format
-                    let img = img.resize_exact(width, height, FilterType::Nearest);
+                    let img = img.resize_exact(VIDEO_WIDTH, VIDEO_HEIGHT, FilterType::Nearest);
                     let img = img.to_rgb8();
-                    let i420_data = rgb_to_i420(&img);
-                    frames.push(i420_data);
+                    frames.push(rgb_to_i420(&img));
                     debug!("Loaded frame: {}", path);
                 }
                 Err(e) => {
@@ -105,17 +128,41 @@ impl VideoProducer {
         if frames.is_empty() {
             return Err(anyhow::anyhow!("No frames loaded from {image_dir}"));
         }
+        Ok(frames)
+    }
 
-        info!("Loaded {} frames for {}", frames.len(), user_id);
+    fn video_loop(
+        user_id: String,
+        source: VideoSource,
+        settings: VideoSettings,
+        packet_sender: Sender<Vec<u8>>,
+        quit: Arc<AtomicBool>,
+    ) -> anyhow::Result<()> {
+        let width = VIDEO_WIDTH;
+        let height = VIDEO_HEIGHT;
+        let framerate = settings.fps;
+        let packet_interval = Duration::from_secs(1) / framerate;
 
-        // Initialize VP9 encoder
+        info!(
+            "Video producer started for {} ({}x{} @ {}fps, {} kbps)",
+            user_id, width, height, framerate, settings.bitrate_kbps
+        );
+
+        let frames = match source {
+            VideoSource::JpegSequence(image_dir) => {
+                Frames::Cycle(Self::load_jpeg_sequence(&image_dir)?)
+            }
+            VideoSource::Clip(clip) => Frames::Clip(clip),
+        };
+
         let mut video_encoder = VideoEncoderBuilder::new(framerate, 5) // cpu_used=5
             .set_resolution(width, height)
             .build()?;
-        video_encoder.update_bitrate_kbps(500)?; // 500kbps default
+        video_encoder.update_bitrate_kbps(settings.bitrate_kbps)?;
 
-        let mut frame_iterator = frames.into_iter().cycle();
+        let mut drops = DropLog::new("video", &user_id);
         let mut sequence = 0u64;
+        let mut next_tick = Instant::now();
 
         loop {
             if quit.load(Ordering::Relaxed) {
@@ -123,17 +170,16 @@ impl VideoProducer {
                 break;
             }
 
-            // Get next frame
-            let frame_data = frame_iterator.next().unwrap();
+            let frame_data = frames.at_tick(sequence, framerate);
 
             // Encode to VP9 (exactly same as videocall-cli)
-            let frames_result = video_encoder.encode(sequence as i64, &frame_data)?;
+            let frames_result = video_encoder.encode(sequence as i64, frame_data)?;
 
             // Send each encoded frame (exactly same as videocall-cli)
             for frame in frames_result {
                 let media_packet = MediaPacket {
                     media_type: MediaType::VIDEO.into(),
-                    data: frame.data.to_vec(), // Real VP9 encoded data!
+                    data: frame.data.to_vec(),
                     user_id: user_id.clone().into_bytes(),
                     frame_type: if frame.key { "key" } else { "delta" }.to_string(),
                     timestamp: get_timestamp_ms(),
@@ -158,7 +204,7 @@ impl VideoProducer {
                 // Send packet
                 let packet_data = packet_wrapper.write_to_bytes()?;
                 if let Err(e) = packet_sender.try_send(packet_data) {
-                    warn!("Failed to send video packet for {}: {}", user_id, e);
+                    drops.record(&e);
                 } else {
                     trace!(
                         "Sent VP9 frame {} ({} bytes, {}) for {}",
@@ -171,7 +217,16 @@ impl VideoProducer {
             }
 
             sequence += 1;
-            thread::sleep(packet_interval);
+
+            // Sleep to the next tick of the fixed frame clock. When encoding
+            // falls behind, the clock restarts from now instead of bursting.
+            next_tick += packet_interval;
+            let now = Instant::now();
+            if next_tick > now {
+                thread::sleep(next_tick - now);
+            } else {
+                next_tick = now;
+            }
         }
 
         Ok(())
@@ -191,10 +246,8 @@ impl Drop for VideoProducer {
     }
 }
 
-// VP9 encoder implemented using exact same approach as videocall-cli
-
-// Convert RGB image to I420 format (same as videocall-cli)
-fn rgb_to_i420(image: &ImageBuffer<Rgb<u8>, Vec<u8>>) -> Vec<u8> {
+/// Converts an RGB image to I420 (same as videocall-cli).
+pub(crate) fn rgb_to_i420(image: &ImageBuffer<Rgb<u8>, Vec<u8>>) -> Vec<u8> {
     let width = image.width() as usize;
     let height = image.height() as usize;
     let mut i420_data = vec![0u8; width * height * 3 / 2];

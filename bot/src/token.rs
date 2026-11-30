@@ -49,9 +49,17 @@ impl RoomTokenSigner {
         Self::new(&secret)
     }
 
-    pub fn mint(&self, user_id: &str, room: &str) -> anyhow::Result<String> {
-        generate_room_token(&self.secret, TOKEN_TTL_SECS, user_id, room, false, user_id)
-            .context("failed to sign room token")
+    /// Signs a non-host token for `user_id` in `room`, showing `display_name`.
+    pub fn mint(&self, user_id: &str, room: &str, display_name: &str) -> anyhow::Result<String> {
+        generate_room_token(
+            &self.secret,
+            TOKEN_TTL_SECS,
+            user_id,
+            room,
+            false,
+            display_name,
+        )
+        .context("failed to sign room token")
     }
 }
 
@@ -65,7 +73,7 @@ mod tests {
     fn minted_token_carries_the_bot_claims() {
         assert!(RoomTokenSigner::new("").is_err());
         let token = RoomTokenSigner::new("bot-test-secret")
-            .and_then(|signer| signer.mint("bot001", "load-test"))
+            .and_then(|signer| signer.mint("goron-king", "load-test", "Goron King"))
             .expect("mint");
         let payload = token.split('.').nth(1).and_then(base64url_decode);
         // JSON is YAML, so the bot's YAML parser reads the payload.
@@ -73,8 +81,9 @@ mod tests {
             serde_yaml::from_slice(&payload.expect("payload")).expect("claims");
         assert_eq!(
             (claims.sub.as_str(), claims.room.as_str()),
-            ("bot001", "load-test")
+            ("goron-king", "load-test")
         );
+        assert_eq!(claims.display_name, "Goron King");
         assert!(!claims.is_host);
     }
 }

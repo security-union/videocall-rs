@@ -209,6 +209,9 @@ pub struct OAuthRequestRow {
     /// SHA-256 (hex) of the pre-login cookie of the browser that started
     /// this login. `None` only on rows stored before the column existed.
     pub browser_binding_hash: Option<String>,
+    /// The provider the login started with. `None` only on rows stored
+    /// before the column existed.
+    pub provider: Option<String>,
 }
 
 // ---- Conversions to API response types -------------------------------------

@@ -197,7 +197,10 @@ The Meeting Backend enforces CORS on all responses. The behavior depends on the 
 | `OAUTH_TOKEN_URL` | No | discovered | Token endpoint; overrides discovery |
 | `OAUTH_JWKS_URL` | No | discovered | JWKS endpoint for ID token signature verification; startup fails if neither this nor discovery provides one |
 | `OAUTH_USERINFO_URL` | No | discovered | UserInfo endpoint, asked when the ID token lacks `email` or `email_verified` |
-| `OAUTH_PROVIDER_NAME` | No | `google` | Name of the issuer in the `identities` table |
+| `OAUTH_PROVIDER_NAME` | No | `google` | Name of the provider in the `identities` table (`a-z`, `0-9`, `-`, at most 32) |
+| `OAUTH_PROVIDERS` | No | -- | Several providers, e.g. `google,okta`; each then reads `OAUTH_<NAME>_*`. See [Several providers](OAUTH_HELM_CONFIGURATION.md#several-providers) |
+| `OAUTH_LEGACY_ISSUER` | No | the single provider's issuer | Issuer the pre-identity accounts came from, or `none`; required with several providers while such accounts wait |
+| `OAUTH_AUTHORITATIVE_DOMAINS` | No | -- | Email domains a non-Google provider may link existing accounts for (`OAUTH_<NAME>_AUTHORITATIVE_DOMAINS` with several) |
 | `OAUTH_ASSUME_EMAIL_VERIFIED` | No | `false` | Accept a missing `email_verified` claim (new accounts only, never linking); see [OAuth configuration](OAUTH_HELM_CONFIGURATION.md#accounts-and-email-verification) |
 | `OAUTH_SCOPES` | No | `openid email profile` | Space-separated OAuth scopes |
 | `AFTER_LOGIN_URL` | No | `/` | Redirect target after successful OAuth login |

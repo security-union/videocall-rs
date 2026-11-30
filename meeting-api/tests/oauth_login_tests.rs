@@ -50,7 +50,11 @@ async fn oauth_state(pool: &meeting_api::db::DbPool) -> meeting_api::state::AppS
         "email_verified": true,
         "name": "Alice Example",
     }));
-    idp.state(pool, "google")
+    // Every run is a new subject for the same address, so the issuer has to
+    // be allowed to link it.
+    let mut oauth = idp.oauth_config("google");
+    oauth.authoritative_domains = vec!["example.com".to_string()];
+    idp.state_with(pool, oauth)
 }
 
 /// The callback failed closed: a 500 whose engineering detail names the

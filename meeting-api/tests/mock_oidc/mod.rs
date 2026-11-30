@@ -37,9 +37,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use http_body_util::BodyExt;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-use meeting_api::config::OAuthConfig;
+use meeting_api::config::{OAuthConfig, OAuthProviders};
 use meeting_api::db::DbPool;
-use meeting_api::oauth::JwksCache;
+use meeting_api::oauth::JwksCaches;
 use meeting_api::state::AppState;
 use meeting_api::token::decode_session_token;
 use rsa::pkcs8::EncodePrivateKey;
@@ -181,6 +181,10 @@ impl MockIdp {
     pub fn oauth_config(&self, provider_name: &str) -> OAuthConfig {
         OAuthConfig {
             provider_name: provider_name.to_string(),
+            display_name: provider_name.to_string(),
+            env_prefix: "OAUTH_".to_string(),
+            prompt: None,
+            authoritative_domains: Vec::new(),
             client_id: MOCK_CLIENT_ID.to_string(),
             client_secret: None,
             redirect_url: "http://localhost:8081/login/callback".to_string(),
@@ -203,14 +207,22 @@ impl MockIdp {
     }
 
     pub fn state_with(&self, pool: &DbPool, oauth: OAuthConfig) -> AppState {
-        let mut state = build_state(pool.clone());
-        state.jwks_cache = oauth
-            .jwks_url
-            .clone()
-            .map(|url| JwksCache::new(url, oauth.http.clone()));
-        state.oauth = Some(oauth);
-        state
+        state_with_providers(pool, vec![oauth], None)
     }
+}
+
+/// Test state with several providers, in this order, each verified with
+/// its own JWKS cache.
+pub fn state_with_providers(
+    pool: &DbPool,
+    providers: Vec<OAuthConfig>,
+    legacy_issuer: Option<String>,
+) -> AppState {
+    let providers = OAuthProviders::new(providers, legacy_issuer).expect("valid providers");
+    let mut state = build_state(pool.clone());
+    state.jwks_cache = Some(Arc::new(JwksCaches::for_providers(&providers)));
+    state.oauth = Some(Arc::new(providers));
+    state
 }
 
 // ---------------------------------------------------------------------------
@@ -263,14 +275,28 @@ pub async fn start_login(
     return_to: Option<&str>,
     cookie: Option<&str>,
 ) -> Started {
-    let uri = match return_to {
-        Some(target) => format!(
-            "/login?{}",
-            form_urlencoded::Serializer::new(String::new())
-                .append_pair("returnTo", target)
-                .finish()
-        ),
-        None => "/login".to_string(),
+    start_login_with(state, None, return_to, cookie).await
+}
+
+/// `/login` with a `provider` parameter when given.
+pub async fn start_login_with(
+    state: &AppState,
+    provider: Option<&str>,
+    return_to: Option<&str>,
+    cookie: Option<&str>,
+) -> Started {
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    if let Some(provider) = provider {
+        query.append_pair("provider", provider);
+    }
+    if let Some(target) = return_to {
+        query.append_pair("returnTo", target);
+    }
+    let query = query.finish();
+    let uri = if query.is_empty() {
+        "/login".to_string()
+    } else {
+        format!("/login?{query}")
     };
     let mut req = Request::builder().uri(uri);
     if let Some(cookie) = cookie {
@@ -304,15 +330,46 @@ pub async fn finish_login(
     code: &str,
     cookie: Option<&str>,
 ) -> Response {
-    let query = form_urlencoded::Serializer::new(String::new())
+    finish_login_with(state, csrf_state, code, cookie, &[], &[]).await
+}
+
+/// The callback with extra query parameters and request headers.
+pub async fn finish_login_with(
+    state: &AppState,
+    csrf_state: &str,
+    code: &str,
+    cookie: Option<&str>,
+    extra_query: &[(&str, &str)],
+    headers: &[(&str, &str)],
+) -> Response {
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query
         .append_pair("state", csrf_state)
-        .append_pair("code", code)
-        .finish();
+        .append_pair("code", code);
+    for (key, value) in extra_query {
+        query.append_pair(key, value);
+    }
+    let query = query.finish();
     let mut req = Request::builder().uri(format!("/login/callback?{query}"));
     if let Some(cookie) = cookie {
         req = req.header("cookie", cookie);
     }
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
     send(state, req.body(Body::empty()).unwrap()).await
+}
+
+/// A whole login with `provider`, in one browser.
+pub async fn sign_in_with(state: &AppState, provider: &str) -> Response {
+    let started = start_login_with(state, Some(provider), None, None).await;
+    finish_login(
+        state,
+        &started.csrf_state,
+        &started.nonce,
+        Some(&started.cookie),
+    )
+    .await
 }
 
 /// A whole login in one browser: `/login`, then the callback with its cookie.

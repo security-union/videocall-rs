@@ -229,6 +229,17 @@ pub async fn stamp_legacy_issuer(pool: &DbPool, issuer: &str) -> Result<u64, sql
     .rows_affected())
 }
 
+/// Accounts the migration marked that are not bound to an issuer yet and
+/// whose window is still open.
+pub async fn count_unbound_legacy(pool: &DbPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM users \
+         WHERE legacy_issuer IS NULL AND legacy_until > {SQL_NOW}"
+    ))
+    .fetch_one(pool)
+    .await
+}
+
 async fn clear_legacy_marker(
     tx: &mut sqlx::Transaction<'static, Db>,
     user_id: &str,

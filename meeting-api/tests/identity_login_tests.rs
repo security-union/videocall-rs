@@ -17,9 +17,9 @@
 //! A known pair signs in as its user. An unknown pair needs a verified
 //! email; it links to an existing account only when the issuer is
 //! authoritative for that address (Google: `@gmail.com` or a Workspace `hd`;
-//! other issuers: `email_verified`), and is refused rather than merged when
-//! it isn't. The user id stays the email, so sessions, devices and meeting
-//! ownership keep working. Run against Postgres or SQLite via `DATABASE_URL`.
+//! other issuers: a verified address on one of their listed domains), and is
+//! refused rather than merged when it isn't. The user id stays the email, so
+//! sessions, devices and meeting ownership keep working. Run against Postgres or SQLite via `DATABASE_URL`.
 
 mod mock_oidc;
 mod test_helpers;
@@ -472,9 +472,11 @@ async fn google_non_authoritative_address_creates_a_new_account_when_free() {
     assert_eq!(identity_user(&pool, "google", &sub).await, Some(email));
 }
 
+/// Another issuer links an existing account only for a domain it is listed
+/// as authoritative for; by default it is refused.
 #[tokio::test]
 #[serial]
-async fn another_issuer_with_a_verified_email_links_the_existing_account() {
+async fn another_issuer_links_an_existing_account_only_for_its_listed_domains() {
     let pool = get_test_pool().await;
     let idp = MockIdp::start(OTHER_ISSUER).await;
     let u = uniq();
@@ -485,8 +487,18 @@ async fn another_issuer_with_a_verified_email_links_the_existing_account() {
         "email": existing.to_uppercase(),
         "email_verified": true,
     }));
-    let state = idp.state(&pool, "okta");
-    assert_eq!(session_sub(&sign_in(&state).await), existing);
+    assert_refused(
+        sign_in(&idp.state(&pool, "okta")).await,
+        "ACCOUNT_EXISTS_UNLINKED",
+    )
+    .await;
+
+    let mut oauth = idp.oauth_config("okta");
+    oauth.authoritative_domains = vec!["example.com".to_string()];
+    assert_eq!(
+        session_sub(&sign_in(&idp.state_with(&pool, oauth)).await),
+        existing
+    );
 }
 
 #[tokio::test]
@@ -680,6 +692,7 @@ async fn an_email_from_userinfo_decides_the_link() {
     })));
     let mut oauth = idp.oauth_config("okta");
     oauth.userinfo_url = Some(idp.userinfo_url());
+    oauth.authoritative_domains = vec!["example.com".to_string()];
     let state = idp.state_with(&pool, oauth);
 
     assert_eq!(session_sub(&sign_in(&state).await), existing);

@@ -48,7 +48,7 @@ All success and error examples below show the full envelope.
 
 ## Authentication
 
-All meeting-api endpoints (except OAuth login/callback and logout, and the CLI device endpoints in [CLI Device Authentication](#cli-device-authentication)) require a valid **signed session JWT**.
+All meeting-api endpoints (except the [sign-in routes](#sign-in-routes) and logout, and the CLI device endpoints in [CLI Device Authentication](#cli-device-authentication)) require a valid **signed session JWT**.
 
 ### How to authenticate
 
@@ -61,6 +61,42 @@ Pass the session JWT in the `Authorization` header:
 The session JWT is obtained after a successful OAuth login via `GET /login`. The OAuth callback issues the token, and all subsequent API calls must include it in the `Authorization: Bearer` header.
 
 The callback only signs in a verified ID token, and it refuses a login with 403 `EMAIL_NOT_VERIFIED`, `EMAIL_MISSING`, `EMAIL_INVALID`, `ACCOUNT_EXISTS_UNLINKED` or `USERINFO_SUBJECT_MISMATCH` when the issuer's email can't be trusted for that account. The rules are in [OAuth configuration: accounts and email verification](OAUTH_HELM_CONFIGURATION.md#accounts-and-email-verification).
+
+### Sign-in routes
+
+These need no session. The paths are constants in `videocall_meeting_types::login`.
+
+| Route | What it does |
+|---|---|
+| `GET /login/providers` | The configured sign-in providers, in order. Cacheable (`Cache-Control: public, max-age=300`). |
+| `GET /login?provider=<name>&returnTo=<url>` | Starts a sign-in with that provider and redirects to it. Without `provider`, the first one is used. An unknown name is **400** `UNKNOWN_PROVIDER`, or for a browser navigation a 303 to the app's plain `/login`. `returnTo` is a relative path or an absolute URL on an allowed origin; anything else is dropped. |
+| `GET /login/callback` | Where the provider sends the browser back. Not called directly. |
+
+`GET /login/providers` is served as is, without the `APIResponse` envelope:
+
+```json
+{
+  "providers": [
+    { "name": "google", "display_name": "Google", "kind": "google" },
+    { "name": "okta", "display_name": "Acme SSO", "kind": "oidc" }
+  ],
+  "email_login": false
+}
+```
+
+`kind` is `google` when the provider's issuer is Google's and `oidc` otherwise; pick the provider's mark from it, not from `name`, which the operator chooses. A response without `kind` (an older server) reads as `oidc`.
+
+With OAuth off the list is empty. `videocall-meeting-client` has `MeetingApiClient::login_providers()` for it.
+
+The callback answers with the provider the login started with, as stored at `/login`; a `provider` in the callback's query is ignored. If the provider sends an `iss` parameter (RFC 9207) it must be that provider's issuer, or the callback fails with 400.
+
+When a browser's sign-in is refused, the callback doesn't show the 403 JSON. It redirects (**303**) to the app's `/login/refused` page instead (the constant `APP_LOGIN_REFUSED_PATH`), on the origin the login would have returned to (the validated `returnTo`'s, else `AFTER_LOGIN_URL`'s):
+
+```
+{app origin}/login/refused?error=EMAIL_NOT_VERIFIED&provider=okta
+```
+
+`error` is one of the five codes above and nothing else; `provider` is the provider's name. No address or detail is in the URL. A request that doesn't look like a browser navigation (no `Accept: text/html`, no `Sec-Fetch-Mode: navigate`) still gets the 403 JSON, and server errors are never redirected.
 
 `videocall-cli` authenticates with a **device JWT** instead (see [CLI Device Authentication](#cli-device-authentication)), sent as `Authorization: Bearer <device_jwt>`. It is accepted on every meeting, participant and waiting-room endpoint, including update meeting (`PATCH /api/v1/meetings/{meeting_id}`) and end meeting (`POST /api/v1/meetings/{meeting_id}/end`). A device acts with exactly its user's authority: the owner, host and participant checks run against the device's user, and another user's device gets that user's refusal. The account, OAuth and device-management endpoints (`/session`, `/profile`, `GET /api/v1/devices`, `POST /api/v1/devices/authorizations`, `DELETE /api/v1/devices/{id}`) return **403** `BROWSER_SESSION_REQUIRED` for a device JWT.
 

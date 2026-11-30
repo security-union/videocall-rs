@@ -193,7 +193,8 @@ CREATE TABLE public.oauth_requests (
     return_to text,
     nonce character varying(255),
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    browser_binding_hash text
+    browser_binding_hash text,
+    provider text
 );
 
 
@@ -526,4 +527,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20260307000001'),
     ('20261125000000'),
     ('20261126000000'),
-    ('20261130000000');
+    ('20261130000000'),
+    ('20261201000000');

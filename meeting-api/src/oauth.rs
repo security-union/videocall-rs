@@ -442,30 +442,69 @@ pub struct OAuthTokenResponse {
 // Auth URL builder
 // ---------------------------------------------------------------------------
 
-/// Build an OAuth2 authorization URL with PKCE and optional nonce.
+/// Build `provider`'s authorization URL with PKCE, its `prompt` if any,
+/// and an optional nonce.
 pub fn build_auth_url(
-    auth_url: &str,
-    client_id: &str,
-    redirect_url: &str,
-    scopes: &str,
+    provider: &crate::config::OAuthConfig,
     code_challenge: &str,
     csrf_state: &str,
     nonce: Option<&str>,
 ) -> String {
+    let crate::config::OAuthConfig {
+        auth_url,
+        client_id,
+        redirect_url,
+        scopes,
+        prompt,
+        ..
+    } = provider;
     let mut url = format!(
         "{auth_url}?client_id={client_id}\
          &redirect_uri={redirect_url}\
          &response_type=code\
          &scope={scopes}\
-         &prompt=select_account\
          &code_challenge={code_challenge}\
          &code_challenge_method=S256\
          &state={csrf_state}"
     );
+    if let Some(prompt) = prompt.as_deref() {
+        let prompt: String = url::form_urlencoded::byte_serialize(prompt.as_bytes()).collect();
+        url.push_str(&format!("&prompt={prompt}"));
+    }
     if let Some(n) = nonce {
         url.push_str(&format!("&nonce={n}"));
     }
     url
+}
+
+/// Each provider's JWKS cache, by provider name, so a token is only ever
+/// checked against the keys of the provider its login started with.
+#[derive(Default)]
+pub struct JwksCaches(HashMap<String, Arc<JwksCache>>);
+
+impl JwksCaches {
+    /// A cache for every provider that has a JWKS URL.
+    pub fn for_providers(providers: &crate::config::OAuthProviders) -> Self {
+        let mut caches = Self::default();
+        for provider in providers.iter() {
+            if let Some(url) = &provider.jwks_url {
+                caches.insert(
+                    &provider.provider_name,
+                    JwksCache::new(url.clone(), provider.http.clone()),
+                );
+            }
+        }
+        caches
+    }
+
+    pub fn insert(&mut self, provider: &str, cache: Arc<JwksCache>) {
+        self.0.insert(provider.to_string(), cache);
+    }
+
+    /// The cache of `provider`, if it has one.
+    pub fn get(&self, provider: &str) -> Option<&JwksCache> {
+        self.0.get(provider).map(Arc::as_ref)
+    }
 }
 
 // ---------------------------------------------------------------------------

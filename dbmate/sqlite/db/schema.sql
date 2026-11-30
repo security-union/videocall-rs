@@ -5,7 +5,7 @@ CREATE TABLE oauth_requests (
     csrf_state TEXT UNIQUE,
     return_to TEXT,
     nonce TEXT
-, created_at TEXT, browser_binding_hash TEXT);
+, created_at TEXT, browser_binding_hash TEXT, provider TEXT);
 CREATE TABLE users (
     email TEXT PRIMARY KEY CHECK (length(email) <= 255),
     access_token TEXT,
@@ -104,4 +104,5 @@ INSERT INTO "schema_migrations" (version) VALUES
   ('20220807000000'),
   ('20261125000000'),
   ('20261126000000'),
-  ('20261130000000');
+  ('20261130000000'),
+  ('20261201000000');

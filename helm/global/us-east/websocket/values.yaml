@@ -8,7 +8,7 @@ rustlemania-websocket:
   image:
     repository: securityunion/videocall-media-server
     pullPolicy: IfNotPresent
-    tag: main-adbc8125@sha256:bfcc370af5269e49443cd00002a307f10698e07d32b1e6d701227ece2e773aeb
+    tag: main-19a0c87d@sha256:ad167be10a7bc80916621ca40b9d210fd9dfee9b73814ab145458d694c6c7eec
 
   env:
     - name: RUST_LOG

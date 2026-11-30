@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4](https://github.com/security-union/videocall-rs/compare/neteq-v1.0.3...neteq-v1.0.4) - 2026-11-30
+
+### Other
+
+- move rate-control client glue and RTP ingest out of videocall-client ([#977](https://github.com/security-union/videocall-rs/pull/977))
+
 ## [1.0.3](https://github.com/security-union/videocall-rs/compare/neteq-v1.0.2...neteq-v1.0.3) - 2026-11-27
 
 ### Other

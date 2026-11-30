@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/security-union/videocall-rs/compare/videocall-meeting-types-v0.3.0...videocall-meeting-types-v0.3.1) - 2026-11-30
+
+### Added
+
+- *(meeting-api)* a device key has its user's authority on host endpoints ([#979](https://github.com/security-union/videocall-rs/pull/979))
+- *(cli)* create, start and list meetings with a device key ([#970](https://github.com/security-union/videocall-rs/pull/970))
+
 ## [0.3.0](https://github.com/security-union/videocall-rs/compare/videocall-meeting-types-v0.2.0...videocall-meeting-types-v0.3.0) - 2026-11-27
 
 ### Added

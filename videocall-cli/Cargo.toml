@@ -1,6 +1,6 @@
 [package]
 name = "videocall-cli"
-version = "5.0.0"
+version = "6.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
@@ -38,15 +38,15 @@ cpal = "0.15.2"
 ropus = "0.12"  # Pure-Rust Opus encoding
 # Pure-Rust VP9 encoding. Default features pull in zero C dependencies; the
 # libvpx backend is opt-in via the `libvpx` feature below.
-videocall-codecs = { path = "../videocall-codecs", version = "0.1.18" }
+videocall-codecs = { path = "../videocall-codecs", version = "0.2.0" }
 # The camera's rate control, the browser's: the algorithm plus the `client`
 # glue (camera controller, viewer estimators, diagnostics wire encoding).
-videocall-rate-control = { path = "../videocall-rate-control", version = "0.1.0", features = ["client"] }
+videocall-rate-control = { path = "../videocall-rate-control", version = "0.1.1", features = ["client"] }
 videocall-nokhwa = { path = "nokhwa", version = "0.10.10", features = ["input-native", "output-threaded"] }
 # Device-key login (`videocall-cli auth ...`) and meeting join: all HTTP to
 # meeting-api goes through videocall-meeting-client.
-videocall-meeting-client = { path = "../videocall-meeting-client", version = "0.2.0", features = ["device-session"] }
-videocall-meeting-types = { path = "../videocall-meeting-types", version = "0.3.0" }
+videocall-meeting-client = { path = "../videocall-meeting-client", version = "0.2.1", features = ["device-session"] }
+videocall-meeting-types = { path = "../videocall-meeting-types", version = "0.3.1" }
 serde = { version = "1.0", features = ["derive"] }
 # Reads a room token's `exp` claim.
 serde_json = "1.0"
@@ -58,7 +58,7 @@ webbrowser = { version = "1", features = ["hardened"] }
 # default `native` feature pulls axum/clap/tokio for the dashboard tools; we
 # need only the core and the Opus decoder. `neteq::ingest` is the RTP/RED
 # glue shared with the browser client.
-neteq = { path = "../neteq", version = "1.0.3", default-features = false, features = ["ropus"] }
+neteq = { path = "../neteq", version = "1.0.4", default-features = false, features = ["ropus"] }
 # Zero-copy payloads for the WebTransport writer.
 bytes = "1"
 # System root certificates for our own quinn client config.
@@ -99,7 +99,7 @@ keyring = { version = "3.6", features = ["windows-native"] }
 tokio = { version = "1.32.0", features = ["full", "test-util"] }
 # `test-utils`: test pictures and recorded libvpx VP9 streams
 # (`testing::fixtures`), all pure Rust: tests never link libvpx.
-videocall-codecs = { path = "../videocall-codecs", version = "0.1.18", features = ["test-utils"] }
+videocall-codecs = { path = "../videocall-codecs", version = "0.2.0", features = ["test-utils"] }
 tempfile = "3"
 serde_json = "1"
 httpdate = "1"
@@ -109,11 +109,11 @@ httpdate = "1"
 # driver in `src/driver` runs.
 [dependencies.videocall-core]
 path = "../videocall-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [dependencies.videocall-types]
 path = "../videocall-types"
-version = "8.0.0"
+version = "9.0.0"
 
 [features]
 # Default: pure-Rust VP9 encoder (no C dependencies).

@@ -1,6 +1,6 @@
 [package]
 name = "videocall-core"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/security-union/videocall-rs"
@@ -15,4 +15,4 @@ categories = ["network-programming", "multimedia"]
 correcto-core = "0.1.0"
 serde = { version = "1", features = ["derive", "rc"] }
 protobuf = "=3.7.2"
-videocall-types = { path = "../videocall-types", version = "8.0.0" }
+videocall-types = { path = "../videocall-types", version = "9.0.0" }

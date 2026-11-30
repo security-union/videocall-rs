@@ -1,6 +1,6 @@
 [package]
 name = "videocall-codecs"
-version = "0.1.18"
+version = "0.2.0"
 edition = "2021"
 license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
 readme = "README.md"

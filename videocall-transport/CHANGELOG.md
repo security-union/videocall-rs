@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5](https://github.com/security-union/videocall-rs/compare/videocall-transport-v0.2.4...videocall-transport-v0.2.5) - 2026-11-30
+
+### Other
+
+- updated the following local packages: videocall-types
+
 ## [0.2.4](https://github.com/security-union/videocall-rs/compare/videocall-transport-v0.2.3...videocall-transport-v0.2.4) - 2026-11-27
 
 ### Other

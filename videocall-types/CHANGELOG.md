@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.0.0](https://github.com/security-union/videocall-rs/compare/videocall-types-v8.0.0...videocall-types-v9.0.0) - 2026-11-30
+
+### Added
+
+- *(cli)* terminal meeting client (videocall-cli meeting join) ([#974](https://github.com/security-union/videocall-rs/pull/974))
+- Unicode display names, validated by the server ([#980](https://github.com/security-union/videocall-rs/pull/980))
+
 ## [8.0.0](https://github.com/security-union/videocall-rs/compare/videocall-types-v7.0.0...videocall-types-v8.0.0) - 2026-11-27
 
 ### Other

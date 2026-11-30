@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "bot"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5053,7 +5053,7 @@ dependencies = [
 
 [[package]]
 name = "neteq"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "axum 0.7.9",
  "clap",
@@ -8504,7 +8504,7 @@ dependencies = [
 
 [[package]]
 name = "videocall-cli"
-version = "5.0.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -8551,7 +8551,7 @@ dependencies = [
 
 [[package]]
 name = "videocall-client"
-version = "6.0.1"
+version = "7.0.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -8586,7 +8586,7 @@ dependencies = [
 
 [[package]]
 name = "videocall-codecs"
-version = "0.1.18"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "approx",
@@ -8613,7 +8613,7 @@ dependencies = [
 
 [[package]]
 name = "videocall-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "correcto-core",
  "protobuf",
@@ -8636,7 +8636,7 @@ dependencies = [
 
 [[package]]
 name = "videocall-meeting-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "httpdate",
  "log",
@@ -8650,7 +8650,7 @@ dependencies = [
 
 [[package]]
 name = "videocall-meeting-types"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ed25519",
  "ed25519-dalek",
@@ -8739,7 +8739,7 @@ dependencies = [
 
 [[package]]
 name = "videocall-rate-control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "log",
  "protobuf",
@@ -8783,7 +8783,7 @@ dependencies = [
 
 [[package]]
 name = "videocall-transport"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "futures",
@@ -8800,7 +8800,7 @@ dependencies = [
 
 [[package]]
 name = "videocall-types"
-version = "8.0.0"
+version = "9.0.0"
 dependencies = [
  "anyhow",
  "protobuf",

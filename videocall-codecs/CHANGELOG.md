@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/security-union/videocall-rs/compare/videocall-codecs-v0.1.18...videocall-codecs-v0.2.0) - 2026-11-30
+
+### Added
+
+- *(codecs)* pure-Rust VP9 decoder, libvpx decode removed ([#976](https://github.com/security-union/videocall-rs/pull/976))
+
 ## [0.1.18](https://github.com/security-union/videocall-rs/compare/videocall-codecs-v0.1.17...videocall-codecs-v0.1.18) - 2026-11-27
 
 ### Other

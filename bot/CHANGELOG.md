@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0](https://github.com/security-union/videocall-rs/compare/bot-v2.0.0...bot-v2.1.0) - 2026-11-30
+
+### Added
+
+- *(cli)* terminal meeting client (videocall-cli meeting join) ([#974](https://github.com/security-union/videocall-rs/pull/974))
+
 ## [2.0.0](https://github.com/security-union/videocall-rs/compare/bot-v1.3.2...bot-v2.0.0) - 2026-11-27
 
 ### Added

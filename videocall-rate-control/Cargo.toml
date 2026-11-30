@@ -1,6 +1,6 @@
 [package]
 name = "videocall-rate-control"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Viewer-driven video rate control for videocall-rs: capacity and backlog measured by the viewer, drain/probe/hold target and tier choice on the publisher"
@@ -21,7 +21,7 @@ readme = "README.md"
 # encoding). The core above stays dependency-free without it.
 log = { version = "0.4.19", optional = true }
 protobuf = { version = "=3.7.2", optional = true }
-videocall-types = { path = "../videocall-types", version = "8.0.0", optional = true }
+videocall-types = { path = "../videocall-types", version = "9.0.0", optional = true }
 
 [features]
 default = []

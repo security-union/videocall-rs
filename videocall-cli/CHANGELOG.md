@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.0.0](https://github.com/security-union/videocall-rs/compare/videocall-cli-v5.0.0...videocall-cli-v6.0.0) - 2026-11-30
+
+### Added
+
+- *(cli)* terminal meeting client (videocall-cli meeting join) ([#974](https://github.com/security-union/videocall-rs/pull/974))
+- *(cli)* create, start and list meetings with a device key ([#970](https://github.com/security-union/videocall-rs/pull/970))
+
+### Other
+
+- *(cli)* [**breaking**] NixOS VM test for device enrollment against a mock backend ([#960](https://github.com/security-union/videocall-rs/pull/960))
+
 ## [5.0.0](https://github.com/security-union/videocall-rs/compare/videocall-cli-v4.1.2...videocall-cli-v5.0.0) - 2026-11-27
 
 ### Added

@@ -43,8 +43,12 @@ env:
   - name: CORS_ALLOWED_ORIGIN
     value: "https://app.videocall.rs"
   # --- OAuth / OIDC ---
-  # Set OAUTH_ISSUER for OIDC discovery (auto-populates auth/token/jwks URLs, see below).
+  # OAUTH_ISSUER is required whenever OAUTH_CLIENT_ID is set: meeting-api pins the ID
+  # token's iss to it and won't start without it. It also drives OIDC discovery
+  # (auto-populates auth/token/jwks URLs, see below).
   # OAUTH_ISSUER is base URI, e.g. https://accounts.google.com or https://acme.okta.com/oauth2/default
+  # Optional: OAUTH_PROVIDER_NAME (default "google"), OAUTH_ASSUME_EMAIL_VERIFIED (default
+  # "false"); see docs/OAUTH_HELM_CONFIGURATION.md.
   - name: OAUTH_ISSUER
     value: ""
   - name: OAUTH_CLIENT_ID

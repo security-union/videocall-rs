@@ -34,6 +34,7 @@ compile_error!("enable exactly one database backend feature: `postgres` or `sqli
 
 pub mod device_codes;
 pub mod devices;
+pub mod identities;
 pub mod meetings;
 pub mod oauth;
 pub mod participants;

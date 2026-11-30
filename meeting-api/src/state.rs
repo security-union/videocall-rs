@@ -57,8 +57,8 @@ impl AppState {
         let jwks_cache = config
             .oauth
             .as_ref()
-            .and_then(|o| o.jwks_url.as_ref())
-            .map(|url| JwksCache::new(url.clone()));
+            .and_then(|o| o.jwks_url.as_ref().map(|url| (url, &o.http)))
+            .map(|(url, http)| JwksCache::new(url.clone(), http.clone()));
 
         Self {
             db,

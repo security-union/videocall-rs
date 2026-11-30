@@ -60,6 +60,8 @@ Pass the session JWT in the `Authorization` header:
 
 The session JWT is obtained after a successful OAuth login via `GET /login`. The OAuth callback issues the token, and all subsequent API calls must include it in the `Authorization: Bearer` header.
 
+The callback only signs in a verified ID token, and it refuses a login with 403 `EMAIL_NOT_VERIFIED`, `EMAIL_MISSING`, `EMAIL_INVALID`, `ACCOUNT_EXISTS_UNLINKED` or `USERINFO_SUBJECT_MISMATCH` when the issuer's email can't be trusted for that account. The rules are in [OAuth configuration: accounts and email verification](OAUTH_HELM_CONFIGURATION.md#accounts-and-email-verification).
+
 `videocall-cli` authenticates with a **device JWT** instead (see [CLI Device Authentication](#cli-device-authentication)), sent as `Authorization: Bearer <device_jwt>`. It is accepted on every meeting, participant and waiting-room endpoint, including update meeting (`PATCH /api/v1/meetings/{meeting_id}`) and end meeting (`POST /api/v1/meetings/{meeting_id}/end`). A device acts with exactly its user's authority: the owner, host and participant checks run against the device's user, and another user's device gets that user's refusal. The account, OAuth and device-management endpoints (`/session`, `/profile`, `GET /api/v1/devices`, `POST /api/v1/devices/authorizations`, `DELETE /api/v1/devices/{id}`) return **403** `BROWSER_SESSION_REQUIRED` for a device JWT.
 
 If a request carries both a session cookie and a device JWT, the cookie decides who is calling.
@@ -72,7 +74,7 @@ The session JWT contains these claims:
 
 | Claim | Description |
 |-------|-------------|
-| `sub` | User email (identity principal) |
+| `sub` | User id: the account's email address (identity principal) |
 | `name` | Display name |
 | `exp` | Expiration (Unix timestamp) |
 | `iat` | Issued-at (Unix timestamp) |

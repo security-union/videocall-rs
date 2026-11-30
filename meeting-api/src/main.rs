@@ -74,6 +74,20 @@ async fn main() {
         pool
     };
 
+    // Bind the accounts the identities migration marked to the issuer
+    // configured now (first start after the migration; idempotent after).
+    if let Some(oauth) = &config.oauth {
+        let stamped = meeting_api::db::identities::stamp_legacy_issuer(&pool, &oauth.issuer)
+            .await
+            .expect("failed to stamp pre-existing accounts with OAUTH_ISSUER");
+        if stamped > 0 {
+            tracing::info!(
+                "bound {stamped} pre-existing accounts to {}",
+                meeting_api::oauth::canonical_issuer(&oauth.issuer)
+            );
+        }
+    }
+
     // Connect to NATS if configured. The server works without NATS (graceful degradation).
     let nats = match &config.nats_url {
         Some(url) => match async_nats::connect(url).await {

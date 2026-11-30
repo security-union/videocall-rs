@@ -192,11 +192,13 @@ The Meeting Backend enforces CORS on all responses. The behavior depends on the 
 | `OAUTH_CLIENT_ID` | No | -- | OAuth client ID (disables OAuth if unset) |
 | `OAUTH_SECRET` | No | -- | OAuth client secret (omit for public clients using PKCE only) |
 | `OAUTH_REDIRECT_URL` | Cond. | -- | OAuth callback URL (required if `OAUTH_CLIENT_ID` set) |
-| `OAUTH_ISSUER` | No | -- | OIDC issuer URL; enables discovery and JWT `iss` validation |
-| `OAUTH_AUTH_URL` | Cond. | -- | Authorization endpoint (required when `OAUTH_ISSUER` is not set) |
-| `OAUTH_TOKEN_URL` | Cond. | -- | Token endpoint (required when `OAUTH_ISSUER` is not set) |
-| `OAUTH_JWKS_URL` | No | -- | JWKS endpoint for ID token signature verification |
-| `OAUTH_USERINFO_URL` | No | -- | UserInfo endpoint fallback when ID token lacks email |
+| `OAUTH_ISSUER` | Cond. | -- | OIDC issuer URL (required if `OAUTH_CLIENT_ID` set); used for discovery and pinned as the ID token's `iss` |
+| `OAUTH_AUTH_URL` | No | discovered | Authorization endpoint; overrides discovery |
+| `OAUTH_TOKEN_URL` | No | discovered | Token endpoint; overrides discovery |
+| `OAUTH_JWKS_URL` | No | discovered | JWKS endpoint for ID token signature verification; startup fails if neither this nor discovery provides one |
+| `OAUTH_USERINFO_URL` | No | discovered | UserInfo endpoint, asked when the ID token lacks `email` or `email_verified` |
+| `OAUTH_PROVIDER_NAME` | No | `google` | Name of the issuer in the `identities` table |
+| `OAUTH_ASSUME_EMAIL_VERIFIED` | No | `false` | Accept a missing `email_verified` claim (new accounts only, never linking); see [OAuth configuration](OAUTH_HELM_CONFIGURATION.md#accounts-and-email-verification) |
 | `OAUTH_SCOPES` | No | `openid email profile` | Space-separated OAuth scopes |
 | `AFTER_LOGIN_URL` | No | `/` | Redirect target after successful OAuth login |
 | `DEVICE_TOKEN_AUDIENCE` | No | -- | meeting-api's public origin (e.g. `https://api.videocall.rs`); `aud` of device JWTs. Unset disables CLI device login |

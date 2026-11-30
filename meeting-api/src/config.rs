@@ -90,13 +90,17 @@ impl DeviceAuthConfig {
 /// OAuth/OIDC configuration — provider-agnostic.
 #[derive(Debug, Clone)]
 pub struct OAuthConfig {
+    /// Name of this issuer in `identities.provider` (`OAUTH_PROVIDER_NAME`,
+    /// default `"google"`). Changing it on a live deployment makes every
+    /// returning user look new to the identity lookup, so set it once.
+    pub provider_name: String,
     pub client_id: String,
     /// Client secret. `None` for public clients (e.g. native apps using PKCE only).
     pub client_secret: Option<String>,
     pub redirect_url: String,
-    /// OIDC issuer URL (e.g. "https://accounts.google.com"). Used for discovery
-    /// and JWT `iss` validation.
-    pub issuer: Option<String>,
+    /// OIDC issuer URL (e.g. "https://accounts.google.com"). Required: used
+    /// for discovery and pinned as the ID token's `iss`.
+    pub issuer: String,
     /// Authorization endpoint URL.
     pub auth_url: String,
     /// Token endpoint URL.
@@ -112,6 +116,15 @@ pub struct OAuthConfig {
     /// "http://localhost:80,http://localhost:3001"). The origin of
     /// `after_login_url` is implicitly allowed.
     pub allowed_redirect_urls: Vec<String>,
+    /// `OAUTH_ASSUME_EMAIL_VERIFIED` (default `false`): treat an ID token
+    /// that has no `email_verified` claim, and no UserInfo answer carrying
+    /// one, as verified. For issuers that never send the claim (Microsoft
+    /// Entra ID, for one). An explicit `false` is still refused.
+    pub assume_email_verified: bool,
+    /// HTTP client for every call to this issuer, built by
+    /// [`crate::oauth::idp_http_client`] with fixed timeouts. A field so
+    /// tests can swap in a shorter timeout; there is no setting for it.
+    pub http: reqwest::Client,
 }
 
 impl Config {
@@ -128,9 +141,10 @@ impl Config {
     /// - `COOKIE_NAME` (default: `"session"`) — set to a unique value (e.g. `"pr-session"`)
     ///   in PR preview environments to avoid collision with the production cookie
     /// - OAuth: `OAUTH_CLIENT_ID`, `OAUTH_SECRET` (optional), `OAUTH_REDIRECT_URL`,
-    ///   `OAUTH_ISSUER`, `OAUTH_AUTH_URL`, `OAUTH_TOKEN_URL`, `OAUTH_JWKS_URL`,
-    ///   `OAUTH_USERINFO_URL`, `OAUTH_SCOPES` (default: `"openid email profile"`),
-    ///   `AFTER_LOGIN_URL`
+    ///   `OAUTH_ISSUER` (required with `OAUTH_CLIENT_ID`), `OAUTH_AUTH_URL`,
+    ///   `OAUTH_TOKEN_URL`, `OAUTH_JWKS_URL`, `OAUTH_USERINFO_URL`, `OAUTH_SCOPES`
+    ///   (default: `"openid email profile"`), `OAUTH_PROVIDER_NAME` (default:
+    ///   `"google"`), `OAUTH_ASSUME_EMAIL_VERIFIED` (default: `false`), `AFTER_LOGIN_URL`
     /// - `CORS_ALLOWED_ORIGIN` (production: e.g. `"https://app.videocall.rs"` or comma-separated for multiple origins)
     pub fn from_env() -> Result<Self, String> {
         let database_url = env::var("DATABASE_URL")
@@ -175,9 +189,17 @@ impl Config {
             .filter(|s| !s.is_empty())
             .map(|client_id| {
                 let client_secret = env::var("OAUTH_SECRET").ok().filter(|s| !s.is_empty());
-                let issuer = env::var("OAUTH_ISSUER").ok().filter(|s| !s.is_empty());
-                let auth_url = env::var("OAUTH_AUTH_URL").ok().filter(|s| !s.is_empty());
-                let token_url = env::var("OAUTH_TOKEN_URL").ok().filter(|s| !s.is_empty());
+                // The ID token's `iss` is pinned to this, so there is no
+                // configuration without it.
+                let issuer = env::var("OAUTH_ISSUER")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or("OAUTH_ISSUER is required when OAUTH_CLIENT_ID is set")?;
+                // Explicit endpoints override discovery; empty ones are filled
+                // in by resolve_discovery().
+                let auth_url = env::var("OAUTH_AUTH_URL").unwrap_or_default();
+                let token_url = env::var("OAUTH_TOKEN_URL").unwrap_or_default();
                 let jwks_url = env::var("OAUTH_JWKS_URL").ok().filter(|s| !s.is_empty());
                 let userinfo_url = env::var("OAUTH_USERINFO_URL")
                     .ok()
@@ -186,31 +208,20 @@ impl Config {
                     .ok()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "openid email profile".to_string());
-
-                // When no issuer is set, auth_url and token_url must be provided manually.
-                let auth_url = match auth_url {
-                    Some(u) => u,
-                    None if issuer.is_some() => {
-                        // Will be filled in by resolve_discovery().
-                        String::new()
-                    }
-                    None => {
-                        return Err(
-                            "OAUTH_AUTH_URL required when OAUTH_ISSUER is not set".to_string()
-                        );
-                    }
-                };
-                let token_url = match token_url {
-                    Some(u) => u,
-                    None if issuer.is_some() => String::new(),
-                    None => {
-                        return Err(
-                            "OAUTH_TOKEN_URL required when OAUTH_ISSUER is not set".to_string()
-                        );
-                    }
-                };
+                let provider_name = env::var("OAUTH_PROVIDER_NAME")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "google".to_string());
+                if provider_name.len() > 64 {
+                    return Err("OAUTH_PROVIDER_NAME must be at most 64 bytes".to_string());
+                }
+                let assume_email_verified = env::var("OAUTH_ASSUME_EMAIL_VERIFIED")
+                    .map(|v| v == "true" || v == "1")
+                    .unwrap_or(false);
 
                 Ok::<_, String>(OAuthConfig {
+                    provider_name,
                     client_id,
                     client_secret,
                     redirect_url: env::var("OAUTH_REDIRECT_URL")
@@ -237,6 +248,8 @@ impl Config {
                         }
                         urls
                     },
+                    assume_email_verified,
+                    http: crate::oauth::idp_http_client(),
                 })
             })
             .transpose()?;
@@ -260,49 +273,87 @@ impl Config {
         })
     }
 
-    /// Perform OIDC discovery to fill in missing OAuth endpoint URLs.
+    /// Perform OIDC discovery to fill in missing OAuth endpoint URLs, then
+    /// check the result can verify an ID token.
     ///
-    /// Call this after `from_env()`. When `OAUTH_ISSUER` is set, fetches the
-    /// provider's `.well-known/openid-configuration` and uses discovered endpoints
-    /// as defaults (manual overrides via env vars take precedence).
+    /// Call this after `from_env()`. Fetches the issuer's
+    /// `.well-known/openid-configuration` unless every endpoint was set
+    /// explicitly; explicit values take precedence over discovered ones.
+    /// Fails when no JWKS URL is known: meeting-api never accepts an ID
+    /// token it cannot verify.
     pub async fn resolve_discovery(&mut self) -> Result<(), String> {
         let oauth = match &mut self.oauth {
             Some(o) => o,
             None => return Ok(()),
         };
 
-        let issuer = match &oauth.issuer {
-            Some(iss) => iss.clone(),
-            None => return Ok(()),
-        };
+        let fully_configured =
+            !oauth.auth_url.is_empty() && !oauth.token_url.is_empty() && oauth.jwks_url.is_some();
+        if !fully_configured {
+            tracing::info!("Running OIDC discovery for issuer: {}", oauth.issuer);
 
-        tracing::info!("Running OIDC discovery for issuer: {issuer}");
+            let endpoints = crate::oauth::discover_oidc_endpoints(&oauth.http, &oauth.issuer)
+                .await
+                .map_err(|e| format!("OIDC discovery failed: {e:?}"))?;
+            check_discovered_issuer(&oauth.issuer, &endpoints.issuer)?;
 
-        let endpoints = crate::oauth::discover_oidc_endpoints(&issuer)
-            .await
-            .map_err(|e| format!("OIDC discovery failed: {e:?}"))?;
+            if oauth.auth_url.is_empty() {
+                oauth.auth_url = endpoints.authorization_endpoint;
+            }
+            if oauth.token_url.is_empty() {
+                oauth.token_url = endpoints.token_endpoint;
+            }
+            if oauth.jwks_url.is_none() {
+                oauth.jwks_url = endpoints.jwks_uri;
+            }
+            if oauth.userinfo_url.is_none() {
+                oauth.userinfo_url = endpoints.userinfo_endpoint;
+            }
 
-        if oauth.auth_url.is_empty() {
-            oauth.auth_url = endpoints.authorization_endpoint;
+            tracing::info!(
+                "OIDC discovery complete: auth_url={}, token_url={}, jwks_url={:?}, userinfo_url={:?}",
+                oauth.auth_url,
+                oauth.token_url,
+                oauth.jwks_url,
+                oauth.userinfo_url
+            );
         }
-        if oauth.token_url.is_empty() {
-            oauth.token_url = endpoints.token_endpoint;
-        }
-        if oauth.jwks_url.is_none() {
-            oauth.jwks_url = endpoints.jwks_uri;
-        }
-        if oauth.userinfo_url.is_none() {
-            oauth.userinfo_url = endpoints.userinfo_endpoint;
-        }
 
-        tracing::info!(
-            "OIDC discovery complete: auth_url={}, token_url={}, jwks_url={:?}, userinfo_url={:?}",
-            oauth.auth_url,
-            oauth.token_url,
-            oauth.jwks_url,
-            oauth.userinfo_url
-        );
+        oauth.check_verifiable()
+    }
+}
 
+/// OIDC Discovery 4.3: the document's `issuer` must be exactly the issuer it
+/// was fetched for. Anything else means the configuration (or the server)
+/// is not the issuer meeting-api pins ID tokens to.
+pub fn check_discovered_issuer(configured: &str, discovered: &str) -> Result<(), String> {
+    if configured == discovered {
+        Ok(())
+    } else {
+        Err(format!(
+            "OIDC discovery for OAUTH_ISSUER {configured:?} returned issuer {discovered:?}; \
+             set OAUTH_ISSUER to exactly the provider's issuer"
+        ))
+    }
+}
+
+impl OAuthConfig {
+    /// Fail closed: every endpoint the login needs is known, including the
+    /// JWKS that verifies the ID token.
+    pub fn check_verifiable(&self) -> Result<(), String> {
+        if self.auth_url.is_empty() {
+            return Err("OAuth authorization endpoint unknown: set OAUTH_AUTH_URL".to_string());
+        }
+        if self.token_url.is_empty() {
+            return Err("OAuth token endpoint unknown: set OAUTH_TOKEN_URL".to_string());
+        }
+        if self.jwks_url.as_deref().is_none_or(str::is_empty) {
+            return Err(
+                "OAuth JWKS URL unknown: the issuer's discovery document has no jwks_uri; \
+                 set OAUTH_JWKS_URL. ID tokens are never accepted unverified."
+                    .to_string(),
+            );
+        }
         Ok(())
     }
 }
@@ -336,5 +387,66 @@ mod origin_tests {
         );
         assert_eq!(parse_origin("ftp://x"), None);
         assert_eq!(parse_origin("not a url"), None);
+    }
+}
+
+#[cfg(test)]
+mod oauth_config_tests {
+    use super::{check_discovered_issuer, OAuthConfig};
+
+    #[test]
+    fn the_discovered_issuer_must_match_exactly() {
+        assert_eq!(
+            check_discovered_issuer("https://accounts.google.com", "https://accounts.google.com"),
+            Ok(())
+        );
+        assert!(check_discovered_issuer("https://x.example/", "https://x.example").is_err());
+        assert!(check_discovered_issuer("https://x.example", "https://evil.example").is_err());
+    }
+
+    fn config() -> OAuthConfig {
+        OAuthConfig {
+            provider_name: "google".to_string(),
+            client_id: "client".to_string(),
+            client_secret: None,
+            redirect_url: "https://api.example/login/callback".to_string(),
+            issuer: "https://accounts.google.com".to_string(),
+            auth_url: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+            token_url: "https://oauth2.googleapis.com/token".to_string(),
+            jwks_url: Some("https://www.googleapis.com/oauth2/v3/certs".to_string()),
+            userinfo_url: None,
+            scopes: "openid email profile".to_string(),
+            after_login_url: "https://app.example".to_string(),
+            allowed_redirect_urls: Vec::new(),
+            assume_email_verified: false,
+            http: crate::oauth::idp_http_client(),
+        }
+    }
+
+    #[test]
+    fn a_complete_config_is_verifiable() {
+        assert_eq!(config().check_verifiable(), Ok(()));
+    }
+
+    #[test]
+    fn no_jwks_url_fails_closed() {
+        let mut c = config();
+        c.jwks_url = None;
+        assert!(c.check_verifiable().unwrap_err().contains("OAUTH_JWKS_URL"));
+        c.jwks_url = Some(String::new());
+        assert!(c.check_verifiable().is_err());
+    }
+
+    #[test]
+    fn missing_endpoints_are_reported() {
+        let mut c = config();
+        c.auth_url.clear();
+        assert!(c.check_verifiable().unwrap_err().contains("OAUTH_AUTH_URL"));
+        let mut c = config();
+        c.token_url.clear();
+        assert!(c
+            .check_verifiable()
+            .unwrap_err()
+            .contains("OAUTH_TOKEN_URL"));
     }
 }

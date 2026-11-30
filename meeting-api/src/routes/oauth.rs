@@ -34,6 +34,7 @@ use videocall_meeting_types::responses::{APIResponse, ProfileResponse};
 use crate::auth::{extract_cookie_token, AuthUser};
 use crate::db::oauth as db_oauth;
 use crate::error::AppError;
+use crate::identity;
 use crate::oauth;
 use crate::state::AppState;
 use crate::token;
@@ -247,63 +248,65 @@ pub async fn callback(
         .pkce_verifier
         .ok_or_else(|| AppError::internal("missing PKCE verifier"))?;
 
+    // Fail closed: an ID token is only ever read after its signature checks
+    // out. Startup refuses a configuration without a JWKS URL; this covers a
+    // state built some other way.
+    let jwks = state.jwks_cache.as_deref().ok_or_else(|| {
+        tracing::error!("OAuth callback refused: no JWKS configured to verify the ID token");
+        AppError::internal("OAuth is misconfigured")
+    })?;
+
     let (token_response, mut claims) = oauth::exchange_code_for_claims(
+        &oauth_cfg.http,
         &oauth_cfg.redirect_url,
         &oauth_cfg.client_id,
         oauth_cfg.client_secret.as_deref(),
         &pkce_verifier,
         &oauth_cfg.token_url,
         &query.code,
-        state.jwks_cache.as_deref(),
-        oauth_cfg.issuer.as_deref(),
+        jwks,
+        &oauth_cfg.issuer,
         oauth_req.nonce.as_deref(),
     )
     .await?;
 
-    // If the ID token lacks an email claim, fall back to the UserInfo endpoint.
-    if claims.email.as_ref().is_none_or(|e| e.is_empty()) {
+    // When the ID token lacks the email or its verification (Okta's org
+    // authorization server leaves `email_verified` out), ask UserInfo, which
+    // carries every claim of the granted scopes. With the assume flag on a
+    // missing verification needs no answer, so only a missing email asks.
+    // UserInfo counts only if it is about the same subject (OIDC Core
+    // 5.3.2), and its `email_verified` only for the address it is about.
+    let email_missing = claims.email.as_deref().is_none_or(|e| e.trim().is_empty());
+    let verification_missing = claims.email_verified.is_none() && !oauth_cfg.assume_email_verified;
+    if email_missing || verification_missing {
         if let Some(userinfo_url) = &oauth_cfg.userinfo_url {
-            let user_info =
-                oauth::fetch_userinfo(userinfo_url, &token_response.access_token).await?;
-            if claims.email.as_ref().is_none_or(|e| e.is_empty()) {
-                claims.email = user_info.email;
-            }
-            if claims.name.is_empty() {
-                if let Some(name) = user_info.name {
-                    claims.name = name;
+            match oauth::fetch_userinfo(&oauth_cfg.http, userinfo_url, &token_response.access_token)
+                .await
+            {
+                Ok(user_info) => {
+                    if user_info.sub.as_deref() != Some(claims.sub.as_str()) {
+                        tracing::warn!("OAuth callback refused: UserInfo is about another subject");
+                        return Err(identity::LoginRefusal::UserInfoSubjectMismatch.into());
+                    }
+                    fill_from_userinfo(&mut claims, user_info, email_missing);
                 }
-            }
-            if claims.given_name.is_none() {
-                claims.given_name = user_info.given_name;
-            }
-            if claims.family_name.is_none() {
-                claims.family_name = user_info.family_name;
+                // Asked only to learn `email_verified`: without an answer the
+                // claim stays absent and the identity rules decide.
+                Err(e) if !email_missing => {
+                    tracing::warn!("UserInfo failed; treating email_verified as absent: {e:?}");
+                }
+                Err(e) => return Err(e),
             }
         }
     }
 
-    let email = claims
-        .email
-        .as_ref()
-        .filter(|e| !e.is_empty())
-        .ok_or_else(|| AppError::internal("Email not available from ID token or UserInfo"))?
-        .clone();
-
     let display_name = claims.display_name();
-
-    db_oauth::upsert_user(
-        &state.db,
-        &email,
-        &display_name,
-        &token_response.access_token,
-        token_response.refresh_token.as_deref(),
-    )
-    .await?;
+    let user_id = identity::resolve_user(&state.db, oauth_cfg, &claims, &display_name).await?;
 
     // --- Issue signed session JWT inside an HttpOnly cookie ---
     let session_jwt = token::generate_session_token(
         &state.jwt_secret,
-        &email,
+        &user_id,
         &display_name,
         state.session_ttl_secs,
     )?;
@@ -337,11 +340,10 @@ pub async fn callback(
         state.cookie_secure,
     );
 
+    // No email or name here: the display name falls back to the address.
     tracing::info!(
-        "OAuth login successful for {} ({}), redirecting to {}",
-        display_name,
-        email,
-        redirect_url
+        provider = oauth_cfg.provider_name,
+        "OAuth login successful, redirecting to {redirect_url}"
     );
 
     let mut response = Redirect::to(&redirect_url).into_response();
@@ -399,6 +401,40 @@ pub async fn logout(State(state): State<AppState>) -> Result<Response, AppError>
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Take from UserInfo what the ID token lacked. `email_verified` is taken
+/// with the email it belongs to, or alone when UserInfo's address is the
+/// token's (ignoring ASCII case).
+fn fill_from_userinfo(
+    claims: &mut oauth::IdTokenClaims,
+    user_info: oauth::UserInfoResponse,
+    email_missing: bool,
+) {
+    if email_missing {
+        claims.email = user_info.email;
+        claims.email_verified = user_info.email_verified;
+    } else if claims.email_verified.is_none()
+        && user_info.email.as_deref().is_some_and(|e| {
+            claims
+                .email
+                .as_deref()
+                .is_some_and(|c| c.trim().eq_ignore_ascii_case(e.trim()))
+        })
+    {
+        claims.email_verified = user_info.email_verified;
+    }
+    if claims.name.is_empty() {
+        if let Some(name) = user_info.name {
+            claims.name = name;
+        }
+    }
+    if claims.given_name.is_none() {
+        claims.given_name = user_info.given_name;
+    }
+    if claims.family_name.is_none() {
+        claims.family_name = user_info.family_name;
+    }
+}
 
 /// Validate and sanitize a `returnTo` value.
 ///

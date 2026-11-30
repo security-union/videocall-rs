@@ -80,6 +80,25 @@ CREATE TABLE public.devices (
 
 
 --
+-- Name: identities; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.identities (
+    provider text NOT NULL,
+    issuer text NOT NULL,
+    subject text NOT NULL,
+    user_id character varying(255) NOT NULL,
+    email text,
+    email_verified boolean,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_login timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT identities_issuer_check CHECK (((length(issuer) >= 1) AND (length(issuer) <= 2048))),
+    CONSTRAINT identities_provider_check CHECK (((length(provider) >= 1) AND (length(provider) <= 64))),
+    CONSTRAINT identities_subject_check CHECK (((length(subject) >= 1) AND (length(subject) <= 255)))
+);
+
+
+--
 -- Name: meeting_participants; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -231,7 +250,9 @@ CREATE TABLE public.users (
     refresh_token text,
     name text,
     created_at timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
-    last_login timestamp without time zone DEFAULT CURRENT_TIMESTAMP
+    last_login timestamp without time zone DEFAULT CURRENT_TIMESTAMP,
+    legacy_issuer text,
+    legacy_until timestamp with time zone
 );
 
 
@@ -278,6 +299,14 @@ ALTER TABLE ONLY public.devices
 
 ALTER TABLE ONLY public.devices
     ADD CONSTRAINT devices_public_key_key UNIQUE (public_key);
+
+
+--
+-- Name: identities identities_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.identities
+    ADD CONSTRAINT identities_pkey PRIMARY KEY (provider, issuer, subject);
 
 
 --
@@ -355,6 +384,13 @@ CREATE INDEX idx_device_auth_codes_user_id ON public.device_auth_codes USING btr
 --
 
 CREATE INDEX idx_devices_user_live ON public.devices USING btree (user_id) WHERE (revoked_at IS NULL);
+
+
+--
+-- Name: idx_identities_user_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_identities_user_id ON public.identities USING btree (user_id);
 
 
 --
@@ -449,6 +485,14 @@ CREATE TRIGGER update_meetings_updated_at BEFORE UPDATE ON public.meetings FOR E
 
 
 --
+-- Name: identities identities_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.identities
+    ADD CONSTRAINT identities_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(email) ON DELETE CASCADE;
+
+
+--
 -- Name: meeting_participants meeting_participants_meeting_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -481,4 +525,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20260302000000'),
     ('20260307000001'),
     ('20261125000000'),
-    ('20261126000000');
+    ('20261126000000'),
+    ('20261130000000');

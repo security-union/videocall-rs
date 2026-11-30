@@ -15,271 +15,449 @@
  * license, shall be dual licensed as above, without any additional terms or
  * conditions.
  */
+// Portions derived from libvpx, Copyright (c) The WebM Project authors. See LICENSE-libvpx.
 
-//! VP9 frame-header parsing for the decoder (Profile-0, error-resilient subset).
+//! The uncompressed frame header: a port of `read_uncompressed_header` and
+//! its helpers (`setup_frame_size{,_with_refs}`, `setup_loopfilter`,
+//! `setup_quantization`, `setup_segmentation`, `setup_tile_info`) from
+//! libvpx `vp9/decoder/vp9_decodeframe.c`, plus
+//! `vp9_setup_past_independence` from `vp9_entropymode.c`.
 //!
-//! Ports the decoder read path `read_uncompressed_header`
-//! (`vp9/decoder/vp9_decodeframe.c`) restricted to what our pure-Rust encoder
-//! emits: Profile 0, 8-bit I420, error-resilient, single reference, loop filter
-//! off, segmentation off, no forward probability updates. Unlike the test-only
-//! `debug::parser`, this is compiled into every build (including wasm) and
-//! returns typed errors instead of panicking on malformed input.
+//! Like libvpx, parsing mutates the persistent decoder state as it goes, so a
+//! frame that fails half-way leaves the same state behind as libvpx would.
 
-use crate::vp9::common::bit_buffer::BitBufferReader;
-use crate::vp9::common::block::{mi_cols, tile_cols_log2_range, TxMode};
-use crate::vp9::common::bool_coder::BoolReader;
-use crate::vp9::dec::{DecodeError, MAX_DIM};
+use super::probs::FrameContext;
+use super::reader::BitReader;
+use super::tables::*;
+use super::{DecodeError, State, MAX_DIM};
 
-/// Frame type recovered from the uncompressed header.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FrameType {
-    Key,
-    Inter,
+/// Segmentation feature indices (`SEG_LVL_*`).
+pub const SEG_LVL_ALT_Q: usize = 0;
+pub const SEG_LVL_ALT_LF: usize = 1;
+pub const SEG_LVL_REF_FRAME: usize = 2;
+pub const SEG_LVL_SKIP: usize = 3;
+
+const SEG_FEATURE_DATA_MAX: [i32; 4] = [255, 63, 3, 0];
+const SEG_FEATURE_SIGNED: [bool; 4] = [true, true, false, false];
+const SEG_FEATURE_BITS: [u32; 4] = [8, 6, 2, 0];
+
+/// `struct segmentation`.
+#[derive(Clone, Default)]
+pub struct Segmentation {
+    pub enabled: bool,
+    pub update_map: bool,
+    pub update_data: bool,
+    pub temporal_update: bool,
+    pub abs_delta: bool,
+    pub tree_probs: [u8; 7],
+    pub pred_probs: [u8; 3],
+    pub feature_mask: [u8; 8],
+    pub feature_data: [[i16; 4]; 8],
 }
 
-/// `REFS_PER_FRAME` — LAST / GOLDEN / ALTREF reference index slots.
-const REFS_PER_FRAME: usize = 3;
-/// `REF_FRAMES` — number of reference-buffer slots the refresh mask selects.
-pub const REF_FRAMES: usize = 8;
-/// `REF_FRAMES_LOG2` — bit width of one reference-slot index.
-const REF_FRAMES_LOG2: u32 = 3;
-
-/// The header fields the decoder needs to reconstruct a frame of the encoder's
-/// subset.
-#[derive(Clone, Debug)]
-pub struct FrameHeader {
-    pub frame_type: FrameType,
-    pub width: u32,
-    pub height: u32,
-    pub base_qindex: u8,
-    /// `log2` of the number of tile columns (0 = single tile).
-    pub log2_tile_cols: u32,
-    /// Transform mode from the compressed header (`ALLOW_8X8` for this encoder).
-    pub tx_mode: TxMode,
-    /// 8-bit reference-slot refresh mask (`refresh_frame_flags`). Keyframes
-    /// refresh every slot (`0xFF`); this encoder's inter frames refresh slot 0.
-    pub refresh_frame_flags: u8,
-    /// Reference-slot indices for LAST/GOLDEN/ALTREF (inter only; `[0; 3]` on a
-    /// keyframe). `ref_frame_idx[0]` is the LAST slot this encoder motion
-    /// compensates against.
-    pub ref_frame_idx: [u8; REFS_PER_FRAME],
-    /// Byte offset at which the compressed header begins (end of the uncompressed
-    /// header including the 16-bit size field).
-    pub compressed_header_offset: usize,
-    /// Length in bytes of the compressed header.
-    pub compressed_header_size: usize,
-}
-
-impl FrameHeader {
-    /// Byte offset at which the tile payloads begin.
-    pub fn tile_data_offset(&self) -> usize {
-        self.compressed_header_offset + self.compressed_header_size
-    }
-}
-
-/// Frame sync code bytes (`VP9_SYNC_CODE_0..2`) concatenated as a 24-bit literal.
-const SYNC_CODE: u32 = 0x0049_8342 & 0x00FF_FFFF;
-
-/// Parse the uncompressed header and the compressed header's transform mode.
-///
-/// `bytes` is the whole frame. `ref_sizes` supplies the `(width, height)` of each
-/// of the eight reference-buffer slots (or `None` for an empty slot); it is
-/// required to parse an inter frame, which inherits its size from a reference
-/// rather than coding it, and is ignored for keyframes. Returns the recovered
-/// [`FrameHeader`] or a [`DecodeError`] when the stream is truncated, references
-/// an empty slot, or uses a feature outside the supported subset.
-pub fn parse_frame_header(
-    bytes: &[u8],
-    ref_sizes: Option<&[Option<(u32, u32)>; REF_FRAMES]>,
-) -> Result<FrameHeader, DecodeError> {
-    let mut rb = BitBufferReader::new(bytes);
-
-    if rb.read_literal(2) != 2 {
-        return Err(DecodeError::Corrupt("bad frame marker"));
-    }
-    // Profile: two bits (low then high); only profile 0 is supported.
-    let profile = rb.read_bit() | (rb.read_bit() << 1);
-    if profile != 0 {
-        return Err(DecodeError::Unsupported("only VP9 profile 0"));
-    }
-    if rb.read_bit() != 0 {
-        return Err(DecodeError::Unsupported("show_existing_frame"));
+impl Segmentation {
+    /// `segfeature_active`.
+    #[inline]
+    pub fn active(&self, seg: usize, feature: usize) -> bool {
+        self.enabled && self.feature_mask[seg] & (1 << feature) != 0
     }
 
-    let frame_type = if rb.read_bit() == 0 {
-        FrameType::Key
-    } else {
-        FrameType::Inter
-    };
-    let show_frame = rb.read_bit() != 0;
-    let error_resilient = rb.read_bit() != 0;
-    // Both frame types in this subset are always coded error-resilient, which
-    // determines the header bit layout (no reset_frame_context / refresh /
-    // frame_parallel bits). Reject anything else before reading further.
-    if !error_resilient {
-        return Err(DecodeError::Unsupported("non-error-resilient stream"));
+    /// `get_segdata`.
+    #[inline]
+    pub fn data(&self, seg: usize, feature: usize) -> i32 {
+        self.feature_data[seg][feature] as i32
     }
 
-    let (width, height);
-    let mut refresh_frame_flags = 0xFFu8;
-    let mut ref_frame_idx = [0u8; REFS_PER_FRAME];
-    match frame_type {
-        FrameType::Key => {
-            if rb.read_literal(24) != SYNC_CODE {
-                return Err(DecodeError::Corrupt("bad sync code"));
-            }
-            // Profile-0 color config: color_space (3), color_range (1).
-            let _color_space = rb.read_literal(3);
-            let _color_range = rb.read_bit();
-            width = rb.read_literal(16) + 1;
-            height = rb.read_literal(16) + 1;
-            if rb.read_bit() != 0 {
-                return Err(DecodeError::Unsupported("render size != frame size"));
-            }
-            // A keyframe refreshes every reference slot (the `0xFF` default).
-        }
-        FrameType::Inter => {
-            // show_frame == 1 ⇒ no intra_only bit; error_resilient ⇒ no
-            // reset_frame_context bit. This encoder always shows inter frames.
-            if !show_frame {
-                return Err(DecodeError::Unsupported("hidden inter frame"));
-            }
-            let sizes = ref_sizes.ok_or(DecodeError::Corrupt(
-                "inter frame decoded without reference sizes",
-            ))?;
-            refresh_frame_flags = rb.read_literal(8) as u8;
-            for idx in ref_frame_idx.iter_mut() {
-                *idx = rb.read_literal(REF_FRAMES_LOG2) as u8;
-                let _ref_sign_bias = rb.read_bit();
-            }
-            // write_frame_size_with_refs: a `1` bit means "size taken from the
-            // first reference"; this encoder always sets it. The size is inherited
-            // from that reference's buffer, not coded in the header.
-            if rb.read_bit() != 1 {
-                return Err(DecodeError::Unsupported("inter frame codes its own size"));
-            }
-            let (w, h) = sizes[ref_frame_idx[0] as usize]
-                .ok_or(DecodeError::Corrupt("inter frame references an empty slot"))?;
-            width = w;
-            height = h;
-            if rb.read_bit() != 0 {
-                return Err(DecodeError::Unsupported("render size != frame size"));
-            }
-            // This encoder always codes integer-pel MVs (allow_high_precision_mv
-            // = 0). A foreign hp=1 stream reads its MV components with an extra
-            // high-precision bit each, which would silently desync the boolean
-            // reader from this decoder's fixed `usehp = false` MV reader — reject
-            // it loudly at the subset boundary instead.
-            if rb.read_bit() != 0 {
-                return Err(DecodeError::Unsupported("high-precision MV"));
-            }
-            // interp filter: a `0` bit (not SWITCHABLE) then a 2-bit literal.
-            if rb.read_bit() != 0 {
-                return Err(DecodeError::Unsupported("switchable interp filter"));
-            }
-            let _interp_filter = rb.read_literal(2);
-        }
+    fn clear_features(&mut self) {
+        self.feature_mask = [0; 8];
+        self.feature_data = [[0; 4]; 8];
     }
 
-    // Trust boundary: reject oversized dimensions from the untrusted header BEFORE
-    // the caller allocates any dimension-derived buffer. This transitively bounds
-    // the reconstruction buffer and every context/grid vector. (Inter sizes come
-    // from an already-validated reference, so this only ever triggers on a
-    // keyframe, but the check is unconditional for defense in depth.)
-    if width > MAX_DIM || height > MAX_DIM {
-        return Err(DecodeError::TooLarge);
-    }
-
-    // error_resilient ⇒ no refresh_frame_context / frame_parallel bits.
-    let _frame_context_idx = rb.read_literal(2);
-
-    // Loop filter: level (6), sharpness (3), mode_ref_delta_enabled (1).
-    let loop_filter_level = rb.read_literal(6);
-    let _sharpness = rb.read_literal(3);
-    if rb.read_bit() != 0 {
-        return Err(DecodeError::Unsupported("loop filter mode/ref deltas"));
-    }
-    if loop_filter_level != 0 {
-        return Err(DecodeError::Unsupported("loop filter level != 0"));
-    }
-
-    // Quantization: base qindex (8) + three delta flags (all zero).
-    let base_qindex = rb.read_literal(8) as u8;
-    for _ in 0..3 {
-        if rb.read_bit() != 0 {
-            return Err(DecodeError::Unsupported("delta_q"));
-        }
-    }
-
-    // Segmentation.
-    if rb.read_bit() != 0 {
-        return Err(DecodeError::Unsupported("segmentation"));
-    }
-
-    // Tile info.
-    let log2_tile_cols = parse_tile_info(&mut rb, width)?;
-
-    // 16-bit compressed header size, then the header ends on a byte boundary.
-    let compressed_header_size = rb.read_literal(16) as usize;
-    let compressed_header_offset = rb.bytes_read();
-
-    if compressed_header_offset + compressed_header_size > bytes.len() {
-        return Err(DecodeError::Truncated);
-    }
-
-    // Compressed header: recover the transform mode (the rest is all "no update"
-    // for this encoder and does not affect the keyframe decode).
-    let tx_mode = parse_tx_mode(
-        &bytes[compressed_header_offset..compressed_header_offset + compressed_header_size],
-    )?;
-
-    Ok(FrameHeader {
-        frame_type,
-        width,
-        height,
-        base_qindex,
-        log2_tile_cols,
-        tx_mode,
-        refresh_frame_flags,
-        ref_frame_idx,
-        compressed_header_offset,
-        compressed_header_size,
-    })
-}
-
-/// Inverse of `write_tile_info`: columns are coded as increment one-bits from
-/// `min_log2_tile_cols` upward, stopping at a `0` terminator or on reaching
-/// `max_log2_tile_cols`; a single tile row (`log2_tile_rows == 0`) follows.
-fn parse_tile_info(rb: &mut BitBufferReader, width: u32) -> Result<u32, DecodeError> {
-    let (min_log2, max_log2) = tile_cols_log2_range(mi_cols(width));
-    let mut log2_tile_cols = min_log2;
-    while log2_tile_cols < max_log2 {
-        if rb.read_bit() != 0 {
-            log2_tile_cols += 1;
+    /// `vp9_get_qindex`.
+    pub fn qindex(&self, seg: usize, base: i32) -> i32 {
+        if self.active(seg, SEG_LVL_ALT_Q) {
+            let d = self.data(seg, SEG_LVL_ALT_Q);
+            let q = if self.abs_delta { d } else { base + d };
+            q.clamp(0, 255)
         } else {
-            break;
+            base
         }
     }
-    if rb.read_bit() != 0 {
-        return Err(DecodeError::Unsupported("tile rows"));
-    }
-    Ok(log2_tile_cols)
 }
 
-/// Read only the transform mode from the compressed header (`read_tx_mode`).
-fn parse_tx_mode(bytes: &[u8]) -> Result<TxMode, DecodeError> {
-    let mut r = BoolReader::new(bytes);
-    let m = r.read_literal(2) as u8;
-    let tx_mode = if m < TxMode::Allow32X32 as u8 {
-        match m {
-            0 => TxMode::Only4X4,
-            1 => TxMode::Allow8X8,
-            _ => TxMode::Allow16X16,
+/// `struct loopfilter` (the persistent part).
+#[derive(Clone, Default)]
+pub struct LoopFilterParams {
+    pub filter_level: u8,
+    pub sharpness: u8,
+    pub mode_ref_delta_enabled: bool,
+    pub ref_deltas: [i8; 4],
+    pub mode_deltas: [i8; 2],
+}
+
+impl LoopFilterParams {
+    fn set_defaults(&mut self) {
+        self.mode_ref_delta_enabled = true;
+        self.ref_deltas = [1, 0, -1, -1];
+        self.mode_deltas = [0, 0];
+    }
+}
+
+/// Per-frame values the rest of the decode needs.
+#[derive(Clone, Default)]
+pub struct FrameHeader {
+    /// `Some(slot)` for a show-existing-frame header.
+    pub show_existing: Option<usize>,
+    pub refresh_frame_flags: u8,
+    /// Reference slot for LAST, GOLDEN, ALTREF.
+    pub ref_slots: [usize; 3],
+    pub header_size: usize,
+    /// Bytes consumed by the uncompressed header.
+    pub uncompressed_size: usize,
+}
+
+impl State {
+    /// `vp9_setup_past_independence`.
+    pub(super) fn setup_past_independence(&mut self) {
+        self.seg.clear_features();
+        self.seg.abs_delta = false;
+        let n = (self.mi_rows * self.mi_cols) as usize;
+        for m in self.seg_maps.iter_mut() {
+            let n = n.min(m.len());
+            m[..n].fill(0);
         }
-    } else if r.read_bit() != 0 {
-        TxMode::TxModeSelect
-    } else {
-        TxMode::Allow32X32
-    };
-    Ok(tx_mode)
+        self.lf.set_defaults();
+        self.fc = FrameContext::defaults();
+        if self.key_frame || self.error_resilient || self.reset_frame_context == 3 {
+            for c in self.frame_contexts.iter_mut() {
+                *c = self.fc.clone();
+            }
+        } else if self.reset_frame_context == 2 {
+            self.frame_contexts[self.frame_context_idx] = self.fc.clone();
+        }
+        self.sign_bias = [false; 4];
+        self.frame_context_idx = 0;
+    }
+
+    fn read_frame_size(rb: &mut BitReader) -> Result<(u32, u32), DecodeError> {
+        let w = rb.literal(16)? + 1;
+        let h = rb.literal(16)? + 1;
+        Ok((w, h))
+    }
+
+    fn read_render_size(rb: &mut BitReader) -> Result<(), DecodeError> {
+        if rb.bit()? != 0 {
+            Self::read_frame_size(rb)?;
+        }
+        Ok(())
+    }
+
+    /// A frame size within [`MAX_DIM`] per side and the decoder's pixel
+    /// limit, checked before anything is sized from it.
+    fn check_size(&self, width: u32, height: u32) -> Result<(), DecodeError> {
+        let pixels = u64::from(width) * u64::from(height);
+        if width > MAX_DIM || height > MAX_DIM || pixels > self.max_frame_pixels {
+            return Err(DecodeError::TooLarge);
+        }
+        Ok(())
+    }
+
+    /// `resize_context_buffers`: geometry and segmentation maps.
+    fn resize_context(&mut self, width: u32, height: u32) -> Result<(), DecodeError> {
+        self.check_size(width, height)?;
+        if self.width != width || self.height != height {
+            self.mi_cols = width.div_ceil(8);
+            self.mi_rows = height.div_ceil(8);
+            let n = (self.mi_rows * self.mi_cols) as usize;
+            if self.seg_maps[0].len() < n {
+                self.seg_maps = [vec![0; n], vec![0; n]];
+                self.seg_cur = 0;
+            } else {
+                // vp9_init_context_buffers zeroes the last-frame map.
+                let last = 1 - self.seg_cur;
+                self.seg_maps[last][..n].fill(0);
+            }
+            self.width = width;
+            self.height = height;
+        }
+        Ok(())
+    }
+
+    /// `read_bitdepth_colorspace_sampling` for profile 0.
+    fn read_color_config(rb: &mut BitReader) -> Result<(), DecodeError> {
+        let color_space = rb.literal(3)?;
+        if color_space == 7 {
+            // VPX_CS_SRGB
+            return Err(DecodeError::Unsupported("4:4:4 (sRGB) in profile 0"));
+        }
+        rb.bit()?; // color_range
+        Ok(())
+    }
+
+    /// `read_uncompressed_header`.
+    pub(super) fn read_uncompressed_header(
+        &mut self,
+        data: &[u8],
+    ) -> Result<FrameHeader, DecodeError> {
+        let mut rb = BitReader::new(data);
+        let mut hdr = FrameHeader::default();
+        self.last_frame_key = self.key_frame;
+        self.last_intra_only = self.intra_only;
+
+        if rb.literal(2)? != 2 {
+            return Err(DecodeError::Corrupt("invalid frame marker"));
+        }
+        let mut profile = rb.bit()? | (rb.bit()? << 1);
+        if profile > 2 {
+            profile += rb.bit()?;
+        }
+        if profile != 0 {
+            return Err(DecodeError::Unsupported("VP9 profile other than 0"));
+        }
+        self.show_existing = rb.bit()? != 0;
+        if self.show_existing {
+            let slot = rb.literal(3)? as usize;
+            if self.refs[slot].is_none() {
+                return Err(DecodeError::Corrupt("show_existing_frame of an empty slot"));
+            }
+            hdr.show_existing = Some(slot);
+            hdr.refresh_frame_flags = 0;
+            self.lf.filter_level = 0;
+            self.show_frame = true;
+            hdr.uncompressed_size = rb.bytes_read();
+            return Ok(hdr);
+        }
+
+        self.key_frame = rb.bit()? == 0;
+        self.show_frame = rb.bit()? != 0;
+        self.error_resilient = rb.bit()? != 0;
+
+        if self.key_frame {
+            if rb.literal(24)? != 0x49_83_42 {
+                return Err(DecodeError::Corrupt("invalid frame sync code"));
+            }
+            Self::read_color_config(&mut rb)?;
+            hdr.refresh_frame_flags = 0xff;
+            let (w, h) = Self::read_frame_size(&mut rb)?;
+            self.resize_context(w, h)?;
+            Self::read_render_size(&mut rb)?;
+            if self.need_resync {
+                self.refs = Default::default();
+                self.need_resync = false;
+            }
+        } else {
+            self.intra_only = if self.show_frame {
+                false
+            } else {
+                rb.bit()? != 0
+            };
+            self.reset_frame_context = if self.error_resilient {
+                0
+            } else {
+                rb.literal(2)? as u8
+            };
+            if self.intra_only {
+                if rb.literal(24)? != 0x49_83_42 {
+                    return Err(DecodeError::Corrupt("invalid frame sync code"));
+                }
+                hdr.refresh_frame_flags = rb.literal(8)? as u8;
+                let (w, h) = Self::read_frame_size(&mut rb)?;
+                self.resize_context(w, h)?;
+                Self::read_render_size(&mut rb)?;
+                if self.need_resync {
+                    self.refs = Default::default();
+                    self.need_resync = false;
+                }
+            } else if !self.need_resync {
+                hdr.refresh_frame_flags = rb.literal(8)? as u8;
+                for i in 0..3 {
+                    hdr.ref_slots[i] = rb.literal(3)? as usize;
+                    self.sign_bias[1 + i] = rb.bit()? != 0;
+                }
+                // setup_frame_size_with_refs
+                let mut found = None;
+                for i in 0..3 {
+                    if rb.bit()? != 0 {
+                        match &self.refs[hdr.ref_slots[i]] {
+                            Some(f) => {
+                                found = Some((f.crop_width, f.crop_height));
+                                break;
+                            }
+                            None => {
+                                return Err(DecodeError::Corrupt(
+                                    "frame size from an empty reference",
+                                ))
+                            }
+                        }
+                    }
+                }
+                let (w, h) = match found {
+                    Some(d) => d,
+                    None => Self::read_frame_size(&mut rb)?,
+                };
+                self.check_size(w, h)?;
+                let mut has_valid = false;
+                for i in 0..3 {
+                    if let Some(f) = &self.refs[hdr.ref_slots[i]] {
+                        has_valid |= valid_ref_frame_size(f.crop_width, f.crop_height, w, h);
+                    }
+                }
+                if !has_valid {
+                    return Err(DecodeError::Corrupt("referenced frame has invalid size"));
+                }
+                for i in 0..3 {
+                    if self.refs[hdr.ref_slots[i]].is_none() {
+                        return Err(DecodeError::Corrupt("reference slot is empty"));
+                    }
+                }
+                self.resize_context(w, h)?;
+                Self::read_render_size(&mut rb)?;
+                self.allow_hp = rb.bit()? != 0;
+                self.interp_filter = if rb.bit()? != 0 {
+                    SWITCHABLE
+                } else {
+                    LITERAL_TO_FILTER[rb.literal(2)? as usize]
+                };
+            }
+        }
+
+        if self.need_resync {
+            return Err(DecodeError::Corrupt(
+                "keyframe or intra-only frame required",
+            ));
+        }
+
+        if !self.error_resilient {
+            self.refresh_frame_context = rb.bit()? != 0;
+            self.frame_parallel = rb.bit()? != 0;
+        } else {
+            self.refresh_frame_context = false;
+            self.frame_parallel = true;
+        }
+        self.frame_context_idx = rb.literal(2)? as usize;
+
+        if self.key_frame || self.intra_only || self.error_resilient {
+            self.setup_past_independence();
+        }
+
+        // setup_loopfilter
+        self.lf.filter_level = rb.literal(6)? as u8;
+        self.lf.sharpness = rb.literal(3)? as u8;
+        self.lf.mode_ref_delta_enabled = rb.bit()? != 0;
+        if self.lf.mode_ref_delta_enabled && rb.bit()? != 0 {
+            for i in 0..4 {
+                if rb.bit()? != 0 {
+                    self.lf.ref_deltas[i] = rb.signed_literal(6)? as i8;
+                }
+            }
+            for i in 0..2 {
+                if rb.bit()? != 0 {
+                    self.lf.mode_deltas[i] = rb.signed_literal(6)? as i8;
+                }
+            }
+        }
+
+        // setup_quantization
+        self.base_qindex = rb.literal(8)? as i32;
+        let mut delta_q = || -> Result<i32, DecodeError> {
+            Ok(if rb.bit()? != 0 {
+                rb.signed_literal(4)?
+            } else {
+                0
+            })
+        };
+        self.y_dc_delta_q = delta_q()?;
+        self.uv_dc_delta_q = delta_q()?;
+        self.uv_ac_delta_q = delta_q()?;
+        self.lossless = self.base_qindex == 0
+            && self.y_dc_delta_q == 0
+            && self.uv_dc_delta_q == 0
+            && self.uv_ac_delta_q == 0;
+
+        // setup_segmentation
+        let seg = &mut self.seg;
+        seg.update_map = false;
+        seg.update_data = false;
+        seg.enabled = rb.bit()? != 0;
+        if seg.enabled {
+            seg.update_map = rb.bit()? != 0;
+            if seg.update_map {
+                for i in 0..7 {
+                    seg.tree_probs[i] = if rb.bit()? != 0 {
+                        rb.literal(8)? as u8
+                    } else {
+                        255
+                    };
+                }
+                seg.temporal_update = rb.bit()? != 0;
+                if seg.temporal_update {
+                    for i in 0..3 {
+                        seg.pred_probs[i] = if rb.bit()? != 0 {
+                            rb.literal(8)? as u8
+                        } else {
+                            255
+                        };
+                    }
+                } else {
+                    seg.pred_probs = [255; 3];
+                }
+            }
+            seg.update_data = rb.bit()? != 0;
+            if seg.update_data {
+                seg.abs_delta = rb.bit()? != 0;
+                seg.clear_features();
+                for i in 0..8 {
+                    for j in 0..4 {
+                        let mut data = 0i32;
+                        if rb.bit()? != 0 {
+                            seg.feature_mask[i] |= 1 << j;
+                            data = (rb.literal(SEG_FEATURE_BITS[j])? as i32)
+                                .min(SEG_FEATURE_DATA_MAX[j]);
+                            if SEG_FEATURE_SIGNED[j] && rb.bit()? != 0 {
+                                data = -data;
+                            }
+                        }
+                        seg.feature_data[i][j] = data as i16;
+                    }
+                }
+            }
+        }
+
+        // setup_tile_info
+        let sb64_cols = self.mi_cols.div_ceil(8);
+        let mut min_log2 = 0u32;
+        while (64u32 << min_log2) < sb64_cols {
+            min_log2 += 1;
+        }
+        let mut max_log2 = 1u32;
+        while (sb64_cols >> max_log2) >= 4 {
+            max_log2 += 1;
+        }
+        let max_log2 = max_log2 - 1;
+        self.log2_tile_cols = min_log2;
+        let mut max_ones = max_log2.saturating_sub(min_log2);
+        while max_ones > 0 && rb.bit()? != 0 {
+            self.log2_tile_cols += 1;
+            max_ones -= 1;
+        }
+        if self.log2_tile_cols > 6 {
+            return Err(DecodeError::Corrupt("invalid number of tile columns"));
+        }
+        self.log2_tile_rows = rb.bit()?;
+        if self.log2_tile_rows != 0 {
+            self.log2_tile_rows += rb.bit()?;
+        }
+
+        hdr.header_size = rb.literal(16)? as usize;
+        if hdr.header_size == 0 {
+            return Err(DecodeError::Corrupt("invalid compressed header size"));
+        }
+        hdr.uncompressed_size = rb.bytes_read();
+        Ok(hdr)
+    }
+}
+
+/// `valid_ref_frame_size`.
+pub fn valid_ref_frame_size(ref_w: u32, ref_h: u32, w: u32, h: u32) -> bool {
+    2 * w >= ref_w && 2 * h >= ref_h && w <= 16 * ref_w && h <= 16 * ref_h
 }

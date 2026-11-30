@@ -40,7 +40,7 @@ CLIPPY_EXCLUDES := $(shell [ "$$(uname -s)" = "Darwin" ] && echo "--exclude vide
 	dev dev-middleware dev-down status vlog \
 	dev-websocket dev-webtransport dev-meeting-api dev-metrics dev-server-stats dev-ui dev-website theme-gallery theme-gallery-build \
 	check lint lint-fix fmt \
-	check-backend check-backend-down check-backend-sqlite check-ui check-e2e \
+	check-backend check-client check-backend-down check-backend-sqlite check-ui check-e2e \
 	e2e e2e-headed e2e-debug e2e-interop e2e-lint e2e-fmt e2e-install e2e-up e2e-down e2e-build \
 	db-shell clean distclean \
 	tests_run tests_down tests_sqlite_run connect_to_db clippy-fix e2e-ci
@@ -201,10 +201,21 @@ check-backend: ensure-nix ## Backend integration tests against throwaway native 
 		cargo fmt --all --check && \
 		cargo test -p videocall-api -- --nocapture --test-threads=1 && \
 		cargo test -p meeting-api -- --nocapture --test-threads=1 && \
+		cargo test -p videocall-rate-control --features client && \
 		cargo test -p videocall-meeting-types && \
 		cargo test -p videocall-meeting-types --features device-crypto,room-token && \
-		cargo test -p videocall-meeting-client --features device-session && \
-		cargo test -p videocall-cli --lib auth::"
+		cargo test -p videocall-meeting-client --features device-session"
+
+# Build first (compile time is visible and not charged to the test timeouts),
+# then run each suite under coreutils `timeout` (in the nix shell on Linux and
+# macOS) so a hang fails the step with its log instead of cancelling the job.
+# The harness prints "has been running for over 60 seconds" for slow tests.
+check-client: ensure-nix ## videocall-cli and videocall-core tests, each under a hard timeout
+	nix-shell default.nix -A shells.backend-dev --run "\
+		set -euo pipefail && \
+		cargo test --no-run -p videocall-cli -p videocall-core && \
+		timeout --signal=KILL 20m cargo test -p videocall-cli && \
+		timeout --signal=KILL 10m cargo test -p videocall-core"
 
 check-backend-down: ensure-nix ## Stop the check-backend middleware and delete its state
 	-nix-shell default.nix -A shells.dev --run "process-compose down -p $(IT_PC_PORT)"

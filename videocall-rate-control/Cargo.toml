@@ -16,3 +16,15 @@ readme = "README.md"
 # Pure std, no I/O, time passed in: builds for wasm32-unknown-unknown and
 # native alike.
 [dependencies]
+# Only for the `client` feature: the glue every client shares (the camera's
+# controller, the per-stream viewer estimators, the diagnostics wire
+# encoding). The core above stays dependency-free without it.
+log = { version = "0.4.19", optional = true }
+protobuf = { version = "=3.7.2", optional = true }
+videocall-types = { path = "../videocall-types", version = "8.0.0", optional = true }
+
+[features]
+default = []
+# The browser's glue, shared with the native client: `client::camera`,
+# `client::viewer`, `client::wire`.
+client = ["dep:log", "dep:protobuf", "dep:videocall-types"]

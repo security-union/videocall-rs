@@ -1,0 +1,18 @@
+[package]
+name = "videocall-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/security-union/videocall-rs"
+repository = "https://github.com/security-union/videocall-rs"
+readme = "README.md"
+description = "The video-call client's control logic as one pure Correcto state machine, with its rules and the checker configurations that prove them."
+keywords = ["state-machine", "model-checking", "webtransport", "video"]
+categories = ["network-programming", "multimedia"]
+
+[dependencies]
+# Correcto is pre-1.0, so the minor version is the breaking one.
+correcto-core = "0.1.0"
+serde = { version = "1", features = ["derive", "rc"] }
+protobuf = "=3.7.2"
+videocall-types = { path = "../videocall-types", version = "8.0.0" }

@@ -16,185 +16,17 @@
  * conditions.
  */
 
-//! The native decoder implementation using `std::thread`.
+//! The native threaded decoder: the pure-Rust VP9 decoder
+//! ([`crate::vp9::dec::Vp9Decoder`]) on its own thread, reporting pictures
+//! through a callback (the [`Decodable`] shape the jitter buffer drives).
+//! No C codec is linked for decoding. VP8 has no decoder here: its frames
+//! are dropped, with one warning.
 
-use super::{Decodable, DecodedFrame};
+use super::{Decodable, DecodedFrame, VideoCodec};
 use crate::frame::FrameBuffer;
-use std::ffi::c_void;
-use std::ptr;
+use crate::vp9::dec::Vp9Decoder;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
-use vpx_sys::{
-    vpx_codec_ctx_t, vpx_codec_dec_init_ver, vpx_codec_decode, vpx_codec_destroy,
-    vpx_codec_get_frame, vpx_codec_vp9_dx, VPX_CODEC_OK, VPX_DECODER_ABI_VERSION,
-};
-
-// --- Vp9Decoder implementation, now living inside the native module ---
-
-/// A VP9 decoder using libvpx.
-struct Vp9Decoder {
-    context: vpx_codec_ctx_t,
-}
-
-impl Vp9Decoder {
-    fn new() -> Result<Self, String> {
-        let mut context = unsafe { std::mem::zeroed() };
-        let ret = unsafe {
-            vpx_codec_dec_init_ver(
-                &mut context,
-                vpx_codec_vp9_dx(),
-                ptr::null_mut(),
-                0,
-                VPX_DECODER_ABI_VERSION as i32,
-            )
-        };
-        if ret != VPX_CODEC_OK {
-            return Err(format!("Failed to initialize VP9 decoder: {:?}", ret));
-        }
-        Ok(Self { context })
-    }
-}
-
-impl Drop for Vp9Decoder {
-    fn drop(&mut self) {
-        unsafe {
-            vpx_codec_destroy(&mut self.context);
-        }
-    }
-}
-// --- End Vp9Decoder implementation ---
-
-// A wrapper to make the Vp9Decoder Send-able.
-// This is safe because we are only ever accessing the decoder from a single thread.
-struct SendableVp9Decoder(Vp9Decoder);
-unsafe impl Send for SendableVp9Decoder {}
-
-// A mock decoder that does nothing.
-struct MockDecoder;
-impl MockDecoder {
-    fn new() -> Self {
-        Self
-    }
-}
-
-/// A trait for any decoder that can run on the internal thread.
-trait ThreadDecodable: Send {
-    fn decode_frame(&mut self, frame_buffer: &FrameBuffer) -> Result<Vec<DecodedFrame>, String>;
-}
-
-impl ThreadDecodable for SendableVp9Decoder {
-    fn decode_frame(&mut self, frame_buffer: &FrameBuffer) -> Result<Vec<DecodedFrame>, String> {
-        let mut decoded_frames = Vec::new();
-
-        let ret = unsafe {
-            vpx_codec_decode(
-                &mut self.0.context,
-                frame_buffer.frame.data.as_ptr(),
-                frame_buffer.frame.data.len() as u32,
-                ptr::null_mut(),
-                0,
-            )
-        };
-        if ret != VPX_CODEC_OK {
-            let error_msg = unsafe {
-                let error_cstr = vpx_sys::vpx_codec_err_to_string(ret);
-                if error_cstr.is_null() {
-                    "Unknown codec error".to_string()
-                } else {
-                    std::ffi::CStr::from_ptr(error_cstr)
-                        .to_string_lossy()
-                        .into_owned()
-                }
-            };
-            return Err(format!("VPX Decode failed: {}", error_msg));
-        }
-
-        let mut iter = ptr::null_mut::<c_void>();
-        loop {
-            let img = unsafe {
-                vpx_codec_get_frame(
-                    &mut self.0.context,
-                    &mut iter as *mut _ as *mut *const c_void,
-                )
-            };
-            if img.is_null() {
-                break;
-            }
-
-            let image_data = unsafe {
-                let width = (*img).d_w as usize;
-                let height = (*img).d_h as usize;
-
-                // For I420 format, the U and V planes are half the width and height.
-                let uv_width = width / 2;
-                let uv_height = height / 2;
-
-                // Total size = Y plane + U plane + V plane
-                let mut buffer = Vec::with_capacity(width * height + 2 * uv_width * uv_height);
-
-                // Copy Y plane
-                copy_plane_to_buffer(
-                    (*img).planes[0],
-                    (*img).stride[0],
-                    width,
-                    height,
-                    &mut buffer,
-                );
-                // Copy U plane
-                copy_plane_to_buffer(
-                    (*img).planes[1],
-                    (*img).stride[1],
-                    uv_width,
-                    uv_height,
-                    &mut buffer,
-                );
-                // Copy V plane
-                copy_plane_to_buffer(
-                    (*img).planes[2],
-                    (*img).stride[2],
-                    uv_width,
-                    uv_height,
-                    &mut buffer,
-                );
-
-                buffer
-            };
-
-            decoded_frames.push(DecodedFrame {
-                sequence_number: frame_buffer.sequence_number(),
-                width: 0,
-                height: 0,
-                data: image_data,
-            });
-        }
-        Ok(decoded_frames)
-    }
-}
-
-/// Helper to copy a plane from a vpx_image_t to a buffer, accounting for stride.
-unsafe fn copy_plane_to_buffer(
-    plane: *const u8,
-    stride: i32,
-    width: usize,
-    height: usize,
-    buffer: &mut Vec<u8>,
-) {
-    let mut current_ptr = plane;
-    for _ in 0..height {
-        buffer.extend_from_slice(std::slice::from_raw_parts(current_ptr, width));
-        current_ptr = current_ptr.offset(stride as isize);
-    }
-}
-
-impl ThreadDecodable for MockDecoder {
-    fn decode_frame(&mut self, frame_buffer: &FrameBuffer) -> Result<Vec<DecodedFrame>, String> {
-        println!(
-            "[MOCK_DECODER] Pretending to decode frame {}",
-            frame_buffer.sequence_number()
-        );
-        Ok(Vec::new())
-    }
-}
 
 /// A message sent to the native decoder thread.
 enum DecoderMessage {
@@ -202,6 +34,50 @@ enum DecoderMessage {
     Frame(FrameBuffer),
     /// A signal to shut down the thread.
     Shutdown,
+}
+
+/// What runs on the decoder thread.
+enum ThreadDecoder {
+    Vp9(Box<Vp9Decoder>),
+    /// Accepts frames and produces nothing (simulations, codecs without a
+    /// decoder).
+    Mock,
+}
+
+impl ThreadDecoder {
+    fn for_codec(codec: VideoCodec) -> Self {
+        match codec {
+            VideoCodec::Vp9Profile0Level10Bit8 => ThreadDecoder::Vp9(Box::default()),
+            VideoCodec::Mock => ThreadDecoder::Mock,
+            VideoCodec::Vp8 | VideoCodec::Unspecified => {
+                log::warn!("[NativeDecoder] no decoder for {codec:?}; dropping frames");
+                ThreadDecoder::Mock
+            }
+        }
+    }
+
+    fn decode(&mut self, frame_buffer: &FrameBuffer) -> Option<DecodedFrame> {
+        let ThreadDecoder::Vp9(decoder) = self else {
+            log::debug!("[MOCK_DECODER] frame {}", frame_buffer.sequence_number());
+            return None;
+        };
+        match decoder.decode(&frame_buffer.frame.data) {
+            Ok(Some(picture)) => Some(DecodedFrame {
+                sequence_number: frame_buffer.sequence_number(),
+                width: picture.crop_width,
+                height: picture.crop_height,
+                data: picture.export_i420(),
+            }),
+            Ok(None) => None,
+            Err(e) => {
+                log::debug!(
+                    "[NativeDecoder] frame {}: {e}",
+                    frame_buffer.sequence_number()
+                );
+                None
+            }
+        }
+    }
 }
 
 pub struct NativeDecoder {
@@ -213,57 +89,23 @@ impl Decodable for NativeDecoder {
     /// The decoded frame type for native decoding.
     type Frame = DecodedFrame;
 
-    fn new(
-        codec: crate::decoder::VideoCodec,
-        on_decoded_frame: Box<dyn Fn(Self::Frame) + Send + Sync>,
-    ) -> Self {
+    fn new(codec: VideoCodec, on_decoded_frame: Box<dyn Fn(Self::Frame) + Send + Sync>) -> Self {
         let (sender, receiver) = mpsc::channel();
-
         let thread_handle = Some(thread::spawn(move || {
-            let mut decoder: Box<dyn ThreadDecodable> = match codec {
-                crate::decoder::VideoCodec::Vp9Profile0Level10Bit8 => Box::new(SendableVp9Decoder(
-                    Vp9Decoder::new().expect("Failed to create Vp9Decoder"),
-                )),
-                crate::decoder::VideoCodec::Vp8 => {
-                    // VP8 uses the same libvpx decoder
-                    Box::new(SendableVp9Decoder(
-                        Vp9Decoder::new().expect("Failed to create Vp9Decoder"),
-                    ))
-                }
-                crate::decoder::VideoCodec::Mock => Box::new(MockDecoder::new()),
-                crate::decoder::VideoCodec::Unspecified => {
-                    panic!("Cannot create decoder for unspecified codec")
-                }
-            };
-
-            // This is the decoder thread loop.
+            // Created here: the decoder's reference frames are `Rc`s and
+            // never leave this thread.
+            let mut decoder = ThreadDecoder::for_codec(codec);
             while let Ok(message) = receiver.recv() {
                 match message {
                     DecoderMessage::Frame(frame_buffer) => {
-                        println!(
-                            "[DECODER_THREAD] Decoding frame {}",
-                            frame_buffer.sequence_number()
-                        );
-
-                        match decoder.decode_frame(&frame_buffer) {
-                            Ok(images) => {
-                                for img in images {
-                                    on_decoded_frame(img);
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[DECODER_THREAD] Decode error: {}", e);
-                            }
+                        if let Some(frame) = decoder.decode(&frame_buffer) {
+                            on_decoded_frame(frame);
                         }
                     }
-                    DecoderMessage::Shutdown => {
-                        println!("[DECODER_THREAD] Shutting down.");
-                        break;
-                    }
+                    DecoderMessage::Shutdown => break,
                 }
             }
         }));
-
         NativeDecoder {
             thread_handle,
             sender,
@@ -271,26 +113,91 @@ impl Decodable for NativeDecoder {
     }
 
     fn decode(&self, frame: FrameBuffer) {
-        if let Err(e) = self.sender.send(DecoderMessage::Frame(frame)) {
-            eprintln!(
-                "[NativeDecoder] Failed to send frame to decoder thread: {}",
-                e
-            );
+        if self.sender.send(DecoderMessage::Frame(frame)).is_err() {
+            log::debug!("[NativeDecoder] decoder thread is gone; dropping a frame");
         }
     }
 }
 
 impl Drop for NativeDecoder {
     fn drop(&mut self) {
-        println!("[NativeDecoder] Dropping decoder. Signaling shutdown.");
-        // Signal the thread to shut down.
-        if self.sender.send(DecoderMessage::Shutdown).is_err() {
-            eprintln!("[NativeDecoder] Decoder thread already shut down.");
-        }
-
-        // Wait for the thread to finish.
+        let _ = self.sender.send(DecoderMessage::Shutdown);
         if let Some(handle) = self.thread_handle.take() {
-            handle.join().expect("Decoder thread failed to join");
+            if handle.join().is_err() {
+                log::error!("[NativeDecoder] decoder thread panicked");
+            }
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+mod tests {
+    use super::*;
+    use crate::encoder::{Encodable, EncoderConfig};
+    use crate::frame::{FrameCodec, FrameType, VideoFrame};
+    use crate::testing::i420::moving_box;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn decode_through_native(codec: VideoCodec, width: u32, height: u32) -> Vec<DecodedFrame> {
+        let mut encoder = crate::vp9::Vp9Encoder::new(EncoderConfig {
+            width,
+            height,
+            framerate: 30,
+            bitrate_kbps: 300,
+            keyframe_interval: 100,
+            min_quantizer: 20,
+            max_quantizer: 50,
+            cpu_used: 7,
+        })
+        .unwrap();
+        let out: Arc<Mutex<Vec<DecodedFrame>>> = Arc::default();
+        let sink = out.clone();
+        let decoder = NativeDecoder::new(codec, Box::new(move |f| sink.lock().unwrap().push(f)));
+        for seq in 0..3u64 {
+            let picture = moving_box(width, height, seq as u32);
+            let packet = encoder
+                .encode(seq as i64, &picture)
+                .unwrap()
+                .expect("a frame");
+            decoder.decode(FrameBuffer::new(
+                VideoFrame {
+                    sequence_number: seq,
+                    frame_type: if packet.is_keyframe {
+                        FrameType::KeyFrame
+                    } else {
+                        FrameType::DeltaFrame
+                    },
+                    codec: FrameCodec::Vp9Profile0Level10Bit8,
+                    data: packet.data,
+                    timestamp: 0.0,
+                },
+                0,
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while out.lock().unwrap().len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(decoder);
+        let frames = out.lock().unwrap().clone();
+        frames
+    }
+
+    fn expected_len(w: usize, h: usize) -> usize {
+        w * h + 2 * w.div_ceil(2) * h.div_ceil(2)
+    }
+
+    #[test]
+    fn vp9_frames_report_their_size() {
+        let frames = decode_through_native(VideoCodec::Vp9Profile0Level10Bit8, 64, 48);
+        assert_eq!(frames.len(), 3);
+        assert_eq!((frames[0].width, frames[0].height), (64, 48));
+        assert_eq!(frames[0].data.len(), expected_len(64, 48));
+    }
+
+    #[test]
+    fn vp8_has_no_decoder_and_drops_frames() {
+        assert!(decode_through_native(VideoCodec::Vp8, 64, 48).is_empty());
     }
 }

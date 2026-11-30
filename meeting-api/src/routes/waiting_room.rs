@@ -22,7 +22,7 @@ use videocall_meeting_types::{
     responses::{APIResponse, AdmitAllResponse, ParticipantStatusResponse, WaitingRoomResponse},
 };
 
-use crate::auth::AuthUser;
+use crate::auth::CliOrBrowserUser;
 use crate::db::{meetings as db_meetings, participants as db_participants};
 use crate::error::AppError;
 use crate::nats_events;
@@ -43,7 +43,7 @@ async fn require_host(state: &AppState, meeting_id: i32, user_id: &str) -> Resul
 /// GET /api/v1/meetings/{meeting_id}/waiting
 pub async fn get_waiting_room(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    CliOrBrowserUser { user_id, .. }: CliOrBrowserUser,
     Path(meeting_id): Path<String>,
 ) -> Result<Json<APIResponse<WaitingRoomResponse>>, AppError> {
     let meeting = db_meetings::get_by_room_id(&state.db, &meeting_id)
@@ -67,7 +67,7 @@ pub async fn get_waiting_room(
 /// POST /api/v1/meetings/{meeting_id}/admit
 pub async fn admit_participant(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    CliOrBrowserUser { user_id, .. }: CliOrBrowserUser,
     Path(meeting_id): Path<String>,
     Json(body): Json<AdmitRequest>,
 ) -> Result<Json<APIResponse<ParticipantStatusResponse>>, AppError> {
@@ -92,7 +92,7 @@ pub async fn admit_participant(
 /// POST /api/v1/meetings/{meeting_id}/admit-all
 pub async fn admit_all(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    CliOrBrowserUser { user_id, .. }: CliOrBrowserUser,
     Path(meeting_id): Path<String>,
 ) -> Result<Json<APIResponse<AdmitAllResponse>>, AppError> {
     let meeting = db_meetings::get_by_room_id(&state.db, &meeting_id)
@@ -125,7 +125,7 @@ pub async fn admit_all(
 /// POST /api/v1/meetings/{meeting_id}/reject
 pub async fn reject_participant(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    CliOrBrowserUser { user_id, .. }: CliOrBrowserUser,
     Path(meeting_id): Path<String>,
     Json(body): Json<AdmitRequest>,
 ) -> Result<Json<APIResponse<ParticipantStatusResponse>>, AppError> {

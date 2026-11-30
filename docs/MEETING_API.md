@@ -60,7 +60,9 @@ Pass the session JWT in the `Authorization` header:
 
 The session JWT is obtained after a successful OAuth login via `GET /login`. The OAuth callback issues the token, and all subsequent API calls must include it in the `Authorization: Bearer` header.
 
-`videocall-cli` authenticates with a **device JWT** instead (see [CLI Device Authentication](#cli-device-authentication)), sent as `Authorization: Bearer <device_jwt>`. It is accepted only on Get Meeting Info, Join Meeting and Get My Status. Every other meeting endpoint returns **403** `BROWSER_SESSION_REQUIRED` for a device JWT.
+`videocall-cli` authenticates with a **device JWT** instead (see [CLI Device Authentication](#cli-device-authentication)), sent as `Authorization: Bearer <device_jwt>`. It is accepted on every meeting, participant and waiting-room endpoint, including update meeting (`PATCH /api/v1/meetings/{meeting_id}`) and end meeting (`POST /api/v1/meetings/{meeting_id}/end`). A device acts with exactly its user's authority: the owner, host and participant checks run against the device's user, and another user's device gets that user's refusal. The account, OAuth and device-management endpoints (`/session`, `/profile`, `GET /api/v1/devices`, `POST /api/v1/devices/authorizations`, `DELETE /api/v1/devices/{id}`) return **403** `BROWSER_SESSION_REQUIRED` for a device JWT.
+
+If a request carries both a session cookie and a device JWT, the cookie decides who is calling.
 
 > **Browser note**: The web UI (`dioxus-ui`) uses an `HttpOnly` session cookie that the browser sends automatically. This is an implementation detail of the browser client -- for API testing, CLI tools, mobile apps, and all documentation examples, always use the `Authorization: Bearer` header.
 
@@ -183,6 +185,8 @@ The UI's `apiBaseUrl` should point to `http://localhost:8081` for local developm
 
 Lists all meetings **owned by the authenticated user** (excludes deleted meetings, includes ended meetings).
 
+A CLI device JWT gets the same response as its user's browser session.
+
 ```
 GET /api/v1/meetings
 ```
@@ -227,8 +231,7 @@ GET /api/v1/meetings
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
-| 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT |
 
 **Error example (401):**
 ```json
@@ -246,6 +249,12 @@ GET /api/v1/meetings
 ### Create Meeting
 
 Creates a new meeting. The authenticated user becomes the host. The meeting starts in `idle` state.
+
+A CLI device JWT may call this too. The device's user owns the meeting and hosts it when they join it from the CLI.
+
+- Setting a `password` (even an empty one) or a non-empty `attendees` list gets 400 `DEVICE_OPTION_NOT_ALLOWED`. `waiting_room_enabled` may be set either way and defaults to on.
+- A user with 25 meetings that are not ended and not deleted gets 409 `TOO_MANY_OPEN_MEETINGS`. Browser creates don't check this.
+- A meeting started from the CLI stays `active`, and counts toward the 25, until the owner ends it.
 
 ```
 POST /api/v1/meetings
@@ -287,11 +296,12 @@ POST /api/v1/meetings
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
-| 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT |
 | 400 | `INVALID_MEETING_ID` | Invalid ID format |
 | 400 | `TOO_MANY_ATTENDEES` | More than 100 attendees |
+| 400 | `DEVICE_OPTION_NOT_ALLOWED` | CLI device set `password` or `attendees` |
 | 409 | `MEETING_EXISTS` | Meeting ID already taken |
+| 409 | `TOO_MANY_OPEN_MEETINGS` | CLI device, and the user already has 25 meetings that haven't ended |
 
 **Error example (409):**
 ```json
@@ -376,8 +386,7 @@ DELETE /api/v1/meetings/{meeting_id}
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
-| 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT, or a revoked device |
 | 403 | `NOT_OWNER` | Not the meeting owner |
 | 404 | `MEETING_NOT_FOUND` | Meeting does not exist |
 
@@ -390,7 +399,8 @@ Request to join a meeting. If the meeting doesn't exist, it will be **automatica
 - **First user to join** becomes the host; the meeting is created and activated
 - **Hosts** are auto-admitted and receive a `room_token` immediately
 - **Attendees** (non-hosts) enter the waiting room (no `room_token` until admitted)
-- **CLI devices** never host: a missing meeting returns 404 instead of being created, an idle meeting is never activated, and the `room_token` always has `is_host: false` and lasts at most 300 seconds. The creator joining their own active meeting from the CLI skips the waiting room.
+- **CLI devices** never create a meeting: a missing one returns 404. The creator joining from the CLI hosts like a browser creator: their idle meeting is activated, they are admitted with `is_host: true` and a host `room_token`, and the name signed into it becomes the host display name. An ended meeting is never reactivated from the CLI. Anyone else's device goes through the waiting room like a browser. A CLI `room_token` lasts at most 300 seconds.
+- **One row per user.** A user's browser and CLI sessions share one participant row. A CLI join keeps the row's stored display name if one is set, and puts its requested `display_name` only in its own `room_token`.
 
 ```
 POST /api/v1/meetings/{meeting_id}/join
@@ -457,6 +467,8 @@ POST /api/v1/meetings/{meeting_id}/join
 
 > **Rust type**: `APIResponse<ParticipantStatusResponse>`
 
+**Display names.** The server checks `display_name` with the same rule the clients use (`videocall_types::validation::parse_display_name`) and stores and signs the normalised form. Names can be in any script: "José", "李明", "Олена", "محمد" and "नेहा" all work. A name may hold letters, combining accents, digits, spaces and the punctuation `' ’ - ‐ . _ · ・ ׳ ״ ֊`, up to 50 characters. Spaces are trimmed and collapsed, and fullwidth or styled letters are folded to plain ones, so "Ａｌｉｃｅ" is stored as "Alice". Emoji, symbols, other punctuation such as `( ) @ :`, invisible and text-direction control characters, and words that mix scripts (a Cyrillic "А" inside "Alice") are refused with `INVALID_DISPLAY_NAME`; the message names each refused character as `U+XXXX`. Someone who is not the meeting's creator also can't take a name that looks like the host's ("ALICE" or "A1ice" when the host is "Alice"); that answers `DISPLAY_NAME_LOOKALIKE`, and the name stays usable in other meetings. Without a `display_name`, the token carries a name derived from the account, cleaned by the same rule.
+
 The `room_token` is only present when `status` is `"admitted"`. Attendees receive push notifications via their media server connection (using the `observer_token`) when their status changes. The `observer_token` allows waiting participants to connect to the media server in observer mode to receive these notifications.
 
 > **Note:** When the meeting exists but the host hasn't joined yet, a `waiting_for_meeting` status is returned instead of an error. The client can use the `observer_token` to listen for a `MEETING_ACTIVATED` push notification.
@@ -465,6 +477,9 @@ The `room_token` is only present when `status` is `"admitted"`. Attendees receiv
 
 | Status | Code | Description |
 |--------|------|-------------|
+| 400 | `INVALID_MEETING_ID` | Browser join would create a meeting whose id isn't letters, digits, `-` and `_` (at most 255). Existing meetings join whatever their id. |
+| 400 | `INVALID_DISPLAY_NAME` | `display_name` breaks the name rule above; `message` says why |
+| 400 | `DISPLAY_NAME_LOOKALIKE` | `display_name` looks like the host's name and the caller is not the creator |
 | 401 | `UNAUTHORIZED` | Invalid or missing session |
 
 > **Note:** If the meeting doesn't exist, it is created automatically with the joining user as the host.
@@ -515,8 +530,7 @@ GET /api/v1/meetings/{meeting_id}/waiting
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
-| 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT, or a revoked device |
 | 403 | `NOT_HOST` | Requester is not an admitted participant |
 | 404 | `MEETING_NOT_FOUND` | Meeting does not exist |
 
@@ -561,8 +575,7 @@ The admitted participant receives a `PARTICIPANT_ADMITTED` push notification via
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
-| 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT, or a revoked device |
 | 403 | `NOT_HOST` | Requester is not an admitted participant |
 | 404 | `PARTICIPANT_NOT_FOUND` | Participant not in waiting room |
 | 404 | `MEETING_NOT_FOUND` | Meeting does not exist |
@@ -613,8 +626,7 @@ POST /api/v1/meetings/{meeting_id}/admit-all
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
-| 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT, or a revoked device |
 | 403 | `NOT_HOST` | Requester is not an admitted participant |
 | 404 | `MEETING_NOT_FOUND` | Meeting does not exist |
 
@@ -657,8 +669,7 @@ POST /api/v1/meetings/{meeting_id}/reject
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
-| 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT, or a revoked device |
 | 403 | `NOT_HOST` | Requester is not an admitted participant |
 | 404 | `PARTICIPANT_NOT_FOUND` | Participant not in waiting room |
 
@@ -670,7 +681,12 @@ Check your current status in a meeting. While clients can poll this endpoint, th
 
 ```
 GET /api/v1/meetings/{meeting_id}/status
+GET /api/v1/meetings/{meeting_id}/status?display_name=Terminal%20Dario
 ```
+
+`display_name` is optional, for CLI devices only, and names this session's `room_token` only; the stored row is never renamed. Without it the token carries the row's display name, which may be another session's of the same user. The CLI fetches every room token here, so it should send the name it joined with.
+
+The host admitted a name, so the parameter can't be used to come back under a new one. It is honoured only when the caller uses a device JWT and either hosts or created the meeting, or sends the name stored on its row. Otherwise it is ignored and the token carries the stored name. A browser session's parameter is always ignored. A device's name must follow the [display-name rules of Join Meeting](#join-meeting), or the request gets 400 `INVALID_DISPLAY_NAME`. Waiting, rejected and left callers get no `room_token` with or without it.
 
 **Response when waiting (200 OK):**
 ```json
@@ -712,16 +728,21 @@ The client should use the `room_token` to connect to the Media Server immediatel
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
+| 400 | `INVALID_DISPLAY_NAME` | A device sent a `display_name` that breaks the name rule |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT, or a revoked device |
 | 404 | `NOT_IN_MEETING` | Haven't requested to join |
 
 ---
 
 ### Leave Meeting
 
-Leave a meeting. The meeting automatically ends when:
+Leave a meeting. From a browser session, the user's row is marked `left` and the meeting automatically ends when:
 - The host leaves, OR
 - All admitted participants have left
+
+From a CLI device JWT, leave never ends the meeting:
+- **Waiting:** the row is marked `left` and a `WAITING_ROOM_UPDATED` event goes out, so the host's waiting list updates.
+- **Admitted:** nothing changes. The row is shared with the user's browser sessions, and a terminal leaving must not remove them.
 
 ```
 POST /api/v1/meetings/{meeting_id}/leave
@@ -749,15 +770,14 @@ POST /api/v1/meetings/{meeting_id}/leave
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
-| 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT, or a revoked device |
 | 404 | `NOT_IN_MEETING` | Not a participant in this meeting |
 
 ---
 
 ### Get Participants
 
-Lists all admitted participants currently in the meeting.
+Lists all admitted participants currently in the meeting. Only the meeting's creator and admitted participants can call it. Someone waiting, rejected or gone gets `NOT_IN_MEETING`, the same as someone who never joined.
 
 ```
 GET /api/v1/meetings/{meeting_id}/participants
@@ -798,9 +818,9 @@ GET /api/v1/meetings/{meeting_id}/participants
 
 | Status | Code | Description |
 |--------|------|-------------|
-| 401 | `UNAUTHORIZED` | Invalid or missing session |
-| 403 | `BROWSER_SESSION_REQUIRED` | Called with a CLI device JWT |
+| 401 | `UNAUTHORIZED` | Invalid or missing session or device JWT, or a revoked device |
 | 404 | `MEETING_NOT_FOUND` | Meeting does not exist |
+| 404 | `NOT_IN_MEETING` | The caller isn't the creator and isn't admitted |
 
 ---
 
@@ -815,7 +835,7 @@ GET /api/v1/meetings/{meeting_id}/participants
 
 The server stores only the public key. After that the CLI signs a 120 s device JWT for every request (`alg: EdDSA`, `kid` = device id, `aud` = `DEVICE_TOKEN_AUDIENCE`). Devices are listed and revoked at `{app}/devices`. A revoked device gets 401 on its next request; revoking stops new joins within five minutes (the longest a CLI room token lives) but does not cut a relay session that is already connected.
 
-Browser routes use the standard envelope and refuse device JWTs with 403 `BROWSER_SESSION_REQUIRED`. State-changing browser routes also need an `Origin` in `CORS_ALLOWED_ORIGIN` or the `AFTER_LOGIN_URL` origin. CLI routes return `{"error": …, "error_description": …}`.
+Browser-only routes (account, profile, OAuth/session and device management) use the standard envelope and refuse device JWTs with 403 `BROWSER_SESSION_REQUIRED`. State-changing browser routes also need an `Origin` in `CORS_ALLOWED_ORIGIN` or the `AFTER_LOGIN_URL` origin. CLI routes return `{"error": …, "error_description": …}`.
 
 > **Rust types**: `videocall-meeting-types/src/device.rs`
 

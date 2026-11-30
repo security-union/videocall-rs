@@ -18,12 +18,30 @@ Our roadmap includes:
 
 ## Features
 
-- **Cross-platform**: Works on native (libvpx) and WASM (WebCodecs) targets
+- **Cross-platform**: Works on native and WASM (WebCodecs) targets
 - **Built-in Jitter Buffer**: Automatic frame reordering, gap detection, and adaptive playout delay
 - **Ergonomic API**: Simple `push_frame()` interface hides complexity
-- **VP9 Codec Support**: High-quality video compression
+- **Pure-Rust VP9**: Encoder and a decoder for all of VP9 Profile 0 (8-bit 4:2:0), no C library needed
 - **Real-time Optimized**: Designed for low-latency video streaming
 - **Web-ready**: Easy WASM integration with automatic Web Worker setup
+
+## Pure-Rust VP9 decoder
+
+The decoder in `src/vp9/dec/` handles any VP9 Profile 0 stream, not only what our own encoder emits. That covers superframes, show-existing frames, intra-only frames, all block sizes and transforms, lossless, segmentation, tiles, compound prediction, scaled references and the loop filter. Input is untrusted network data, so a bad frame returns an error instead of reading out of bounds.
+
+I check it against C libvpx byte for byte on every shown frame, across the cases in `tests/oracle_vp9_decode.rs`, plus mutation fuzzing in `tests/vp9_decode_fuzz.rs`. libvpx stays only as that test oracle and as the opt-in `libvpx` encoder feature.
+
+VP8 is not decoded. Profiles 1 to 3 (higher bit depth, 4:4:4) return `DecodeError::Unsupported`.
+
+It is about 2.5x to 3x slower than libvpx on one thread. Measured with `tests/decode_perf.rs` on an Apple-silicon Mac, release build:
+
+| Resolution | libvpx | Rust |
+|---|---|---|
+| 640x360   | 0.48 ms/frame | 1.21 ms/frame |
+| 1280x720  | 1.57 ms/frame | 4.61 ms/frame |
+| 1920x1080 | 3.31 ms/frame | 10.00 ms/frame |
+
+Details and the command to reproduce are in [PERFORMANCE.md](PERFORMANCE.md).
 
 ## Quick Start
 

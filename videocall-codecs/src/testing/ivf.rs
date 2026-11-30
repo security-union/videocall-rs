@@ -16,7 +16,7 @@
  * conditions.
  */
 
-//! A minimal IVF (DKIF) container writer.
+//! A minimal IVF (DKIF) container writer and reader.
 //!
 //! IVF is the simplest container `vpxdec`/`ffprobe` accept, so failing oracle
 //! streams can be dumped to disk and inspected with standard tools. Only VP9
@@ -77,6 +77,24 @@ impl<W: Write> IvfWriter<W> {
     }
 }
 
+/// The frame payloads of an IVF file, in order, or `None` if `bytes` is not
+/// a complete IVF file (bad signature, short header, truncated frame).
+pub fn read_frames(bytes: &[u8]) -> Option<Vec<&[u8]>> {
+    if bytes.len() < 32 || &bytes[..4] != b"DKIF" {
+        return None;
+    }
+    let mut pos = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let mut out = Vec::new();
+    while pos < bytes.len() {
+        let header = bytes.get(pos..pos + 12)?;
+        let size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        pos += 12;
+        out.push(bytes.get(pos..pos + size)?);
+        pos += size;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +129,21 @@ mod tests {
             7
         );
         assert_eq!(&out[44..47], &[0xAA, 0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn read_frames_round_trips_and_rejects_truncation() {
+        let mut out = Vec::new();
+        {
+            let mut w = IvfWriter::new(&mut out, 2, 2, 30).unwrap();
+            w.write_frame(&[1, 2, 3], 0).unwrap();
+            w.write_frame(&[], 1).unwrap();
+            w.write_frame(&[4], 2).unwrap();
+        }
+        let frames = read_frames(&out).expect("valid IVF");
+        assert_eq!(frames, vec![&[1u8, 2, 3][..], &[][..], &[4][..]]);
+        assert!(read_frames(&out[..out.len() - 1]).is_none());
+        assert!(read_frames(&out[..40]).is_none());
+        assert!(read_frames(b"not an ivf file at all, 32 bytes+").is_none());
     }
 }

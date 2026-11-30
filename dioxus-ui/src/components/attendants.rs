@@ -1263,7 +1263,7 @@ pub fn AttendantsComponent(
                                             }
                                         }
                                         span { class: "toast-text",
-                                            span { class: "toast-name", "{display_name}" }
+                                            span { class: "toast-name", dir: "auto", "{display_name}" }
                                             br {}
                                             span { class: "toast-action", "{action_text}" }
                                         }

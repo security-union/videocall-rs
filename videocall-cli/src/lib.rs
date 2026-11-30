@@ -17,10 +17,17 @@
  */
 
 pub mod auth;
+pub mod call;
 pub mod cli_args;
 pub(crate) mod constants;
-pub mod consumers;
+pub mod devices;
+pub mod driver;
+pub mod exit;
+pub mod logging;
+pub mod meeting;
 
 pub mod producers;
+pub mod relays;
 pub mod room;
+pub mod session;
 pub mod video_encoder;

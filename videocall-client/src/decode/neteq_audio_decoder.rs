@@ -23,8 +23,8 @@ use crate::audio_constants::{
     rms_to_intensity, AUDIO_LEVEL_DELTA_THRESHOLD, DEFAULT_VAD_THRESHOLD,
 };
 use crate::constants::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
-use crate::decode::rtp_timestamp::{RtpMapping, RtpTimestampMapper};
 use crate::decode::{AudioPeerDecoderTrait, DecodeStatus};
+use neteq::ingest::{unpack_red, RtpMapping, RtpTimestampMapper};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -528,53 +528,6 @@ impl NetEqAudioPeerDecoder {
     fn has_sequence(&self, seq: u64) -> bool {
         self.received_sequences.contains(&seq)
     }
-
-    /// Unpack a RED-encoded audio data buffer.
-    ///
-    /// Expected format:
-    /// `[4-byte primary_len LE][primary_data][4-byte redundant_seq LE][redundant_data]`
-    ///
-    /// Returns `(primary_data, redundant_sequence, redundant_data)` or `None` if
-    /// the buffer is too short or malformed.
-    fn unpack_red_audio(data: &[u8]) -> Option<(Vec<u8>, u32, Vec<u8>)> {
-        // Minimum: 4 (primary_len) + 0 (primary) + 4 (redundant_seq) + 0 (redundant)
-        if data.len() < 8 {
-            return None;
-        }
-
-        let primary_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
-
-        // Sanity check: an individual Opus audio frame should never exceed 10KB.
-        // Reject clearly malformed or corrupt packets early.
-        if primary_len > 10_000 {
-            return None;
-        }
-
-        // Validate: primary_len + 4 (itself) + 4 (redundant_seq) must not exceed total
-        let redundant_seq_offset = 4 + primary_len;
-        if redundant_seq_offset + 4 > data.len() {
-            return None;
-        }
-
-        let primary_data = data[4..4 + primary_len].to_vec();
-
-        let redundant_seq = u32::from_le_bytes([
-            data[redundant_seq_offset],
-            data[redundant_seq_offset + 1],
-            data[redundant_seq_offset + 2],
-            data[redundant_seq_offset + 3],
-        ]);
-
-        let redundant_data = data[redundant_seq_offset + 4..].to_vec();
-
-        Some((primary_data, redundant_seq, redundant_data))
-    }
-
-    /// Public wrapper around `unpack_red_audio` for cross-module tests.
-    #[cfg(test)]
-    pub fn unpack_red_audio_public(data: &[u8]) -> Option<(Vec<u8>, u32, Vec<u8>)> {
-        Self::unpack_red_audio(data)
-    }
 }
 
 impl Drop for NetEqAudioPeerDecoder {
@@ -617,7 +570,7 @@ impl crate::decode::AudioPeerDecoderTrait for NetEqAudioPeerDecoder {
 
         let seq = audio_meta.sequence;
         // `MediaPacket.timestamp` is the sender's wall clock in ms. NetEq needs
-        // 48 kHz RTP timestamps; the mapper derives them (see rtp_timestamp.rs).
+        // 48 kHz RTP timestamps; the mapper derives them (see `neteq::ingest::rtp_timestamp`).
         let sender_time_ms = packet.timestamp;
 
         // Track this sequence number so we can detect duplicates from
@@ -625,8 +578,15 @@ impl crate::decode::AudioPeerDecoderTrait for NetEqAudioPeerDecoder {
         self.record_sequence(seq);
 
         let red = (audio_meta.audio_format == AUDIO_RED_FORMAT)
-            .then(|| Self::unpack_red_audio(&packet.data))
-            .flatten();
+            .then(|| unpack_red(&packet.data))
+            .flatten()
+            .map(|red| {
+                (
+                    red.primary.to_vec(),
+                    red.redundant_seq,
+                    red.redundant.to_vec(),
+                )
+            });
         if audio_meta.audio_format == AUDIO_RED_FORMAT && red.is_none() {
             log::warn!(
                 "RED unpack failed for peer {} seq {}, falling back to raw",
@@ -692,189 +652,7 @@ impl crate::decode::AudioPeerDecoderTrait for NetEqAudioPeerDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use wasm_bindgen_test::*;
-
-    #[wasm_bindgen_test]
-    fn unpack_valid_red_data() {
-        // Manually build a RED buffer:
-        // [4-byte primary_len LE][primary_data][4-byte redundant_seq LE][redundant_data]
-        let primary = b"primary_frame";
-        let redundant = b"redundant_frame";
-        let primary_len = (primary.len() as u32).to_le_bytes();
-        let redundant_seq = 42u32.to_le_bytes();
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&primary_len);
-        data.extend_from_slice(primary);
-        data.extend_from_slice(&redundant_seq);
-        data.extend_from_slice(redundant);
-
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&data);
-        assert!(result.is_some());
-
-        let (p, seq, r) = result.unwrap();
-        assert_eq!(p, primary);
-        assert_eq!(seq, 42);
-        assert_eq!(r, redundant);
-    }
-
-    #[wasm_bindgen_test]
-    fn unpack_empty_input() {
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&[]);
-        assert!(result.is_none(), "empty input should return None");
-    }
-
-    #[wasm_bindgen_test]
-    fn unpack_too_short_input() {
-        // Less than 8 bytes (minimum: 4 primary_len + 0 primary + 4 redundant_seq)
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&[0, 0, 0]);
-        assert!(result.is_none(), "3 bytes should return None");
-
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&[0, 0, 0, 0, 0, 0, 0]);
-        assert!(result.is_none(), "7 bytes should return None");
-    }
-
-    #[wasm_bindgen_test]
-    fn unpack_exactly_8_bytes_zero_length_frames() {
-        // primary_len=0, redundant_seq=0, no primary data, no redundant data
-        let data = [0u8; 8];
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&data);
-        assert!(result.is_some());
-
-        let (p, seq, r) = result.unwrap();
-        assert!(p.is_empty());
-        assert_eq!(seq, 0);
-        assert!(r.is_empty());
-    }
-
-    #[wasm_bindgen_test]
-    fn unpack_primary_len_exceeds_sanity_limit() {
-        // primary_len > 10,000 should return None
-        let primary_len = 10_001u32.to_le_bytes();
-        let mut data = Vec::new();
-        data.extend_from_slice(&primary_len);
-        data.extend_from_slice(&[0u8; 8]); // some filler
-
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&data);
-        assert!(result.is_none(), "primary_len > 10000 should be rejected");
-    }
-
-    #[wasm_bindgen_test]
-    fn unpack_primary_len_at_sanity_limit() {
-        // primary_len == 10,000 should be accepted (boundary)
-        let primary_len = 10_000u32.to_le_bytes();
-        let primary_data = vec![0xAA; 10_000];
-        let redundant_seq = 5u32.to_le_bytes();
-        let redundant_data = b"red";
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&primary_len);
-        data.extend_from_slice(&primary_data);
-        data.extend_from_slice(&redundant_seq);
-        data.extend_from_slice(redundant_data);
-
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&data);
-        assert!(result.is_some(), "primary_len == 10000 should be accepted");
-
-        let (p, seq, r) = result.unwrap();
-        assert_eq!(p.len(), 10_000);
-        assert_eq!(seq, 5);
-        assert_eq!(r, redundant_data);
-    }
-
-    #[wasm_bindgen_test]
-    fn unpack_primary_len_exceeds_data_length() {
-        // primary_len claims 100 bytes but total data is only 20 bytes
-        let primary_len = 100u32.to_le_bytes();
-        let mut data = Vec::new();
-        data.extend_from_slice(&primary_len);
-        data.extend_from_slice(&[0u8; 16]); // only 16 bytes after primary_len header
-
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&data);
-        assert!(
-            result.is_none(),
-            "malformed packet with primary_len > remaining data should return None"
-        );
-    }
-
-    #[wasm_bindgen_test]
-    fn unpack_no_room_for_redundant_seq() {
-        // primary_len = 10, but data only has 4 (header) + 10 (primary) + 3 (not enough for seq)
-        let primary_len = 10u32.to_le_bytes();
-        let mut data = Vec::new();
-        data.extend_from_slice(&primary_len);
-        data.extend_from_slice(&[0xBB; 10]); // primary data
-        data.extend_from_slice(&[0, 0, 0]); // only 3 bytes, need 4 for seq
-
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&data);
-        assert!(
-            result.is_none(),
-            "not enough room for redundant_seq should return None"
-        );
-    }
-
-    #[wasm_bindgen_test]
-    fn unpack_no_redundant_data_after_seq() {
-        // Valid format but zero-length redundant data
-        let primary_len = 5u32.to_le_bytes();
-        let redundant_seq = 99u32.to_le_bytes();
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&primary_len);
-        data.extend_from_slice(b"AUDIO");
-        data.extend_from_slice(&redundant_seq);
-        // No redundant data after seq
-
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&data);
-        assert!(result.is_some());
-
-        let (p, seq, r) = result.unwrap();
-        assert_eq!(p, b"AUDIO");
-        assert_eq!(seq, 99);
-        assert!(r.is_empty());
-    }
-
-    #[wasm_bindgen_test]
-    fn unpack_preserves_binary_data() {
-        // Ensure all byte values 0x00-0xFF are preserved correctly
-        let primary: Vec<u8> = (0..=255).collect();
-        let redundant: Vec<u8> = (0..=255).rev().collect();
-        let primary_len = (primary.len() as u32).to_le_bytes();
-        let redundant_seq = 1000u32.to_le_bytes();
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&primary_len);
-        data.extend_from_slice(&primary);
-        data.extend_from_slice(&redundant_seq);
-        data.extend_from_slice(&redundant);
-
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&data);
-        assert!(result.is_some());
-
-        let (p, seq, r) = result.unwrap();
-        assert_eq!(p, primary);
-        assert_eq!(seq, 1000);
-        assert_eq!(r, redundant);
-    }
-
-    #[wasm_bindgen_test]
-    fn unpack_max_valid_sequence_number() {
-        let primary_len = 1u32.to_le_bytes();
-        let redundant_seq = u32::MAX.to_le_bytes();
-
-        let mut data = Vec::new();
-        data.extend_from_slice(&primary_len);
-        data.push(0xFF); // 1 byte primary
-        data.extend_from_slice(&redundant_seq);
-        data.push(0xAA); // 1 byte redundant
-
-        let result = NetEqAudioPeerDecoder::unpack_red_audio(&data);
-        assert!(result.is_some());
-
-        let (_, seq, _) = result.unwrap();
-        assert_eq!(seq, u32::MAX);
-    }
 
     #[wasm_bindgen_test]
     fn record_and_has_sequence() {

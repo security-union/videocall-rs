@@ -7,8 +7,8 @@ meeting-api:
 
   image:
     repository: securityunion/videocall-meeting-api
-    pullPolicy: Always
-    tag: latest
+    pullPolicy: IfNotPresent
+    tag: main-36e19e4a@sha256:b9a7335ea57e04927d65f0b67b70d84884318a563b620614ca3987d1d224a37d
 
   env:
     - name: RUST_LOG

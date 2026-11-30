@@ -34,6 +34,7 @@
 pub mod api;
 pub mod codecs;
 pub mod error;
+pub mod ingest;
 pub mod neteq;
 pub mod rtc_base;
 pub mod spl;

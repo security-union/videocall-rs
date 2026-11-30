@@ -306,7 +306,10 @@ pub fn WaitingRoom(
                 }
                 h2 { class: "text-title-2", "Waiting to be admitted" }
                 if !display_name.trim().is_empty() {
-                    p { class: "waiting-room-identity text-headline", "Joining as {display_name}" }
+                    p { class: "waiting-room-identity text-headline",
+                        "Joining as "
+                        span { dir: "auto", "{display_name}" }
+                    }
                 }
                 p { class: "waiting-room-message text-secondary",
                     "The meeting host will let you in soon."

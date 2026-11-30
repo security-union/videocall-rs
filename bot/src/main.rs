@@ -19,20 +19,24 @@
 mod audio_producer;
 mod config;
 mod constants;
+mod gif_clip;
+mod send_drops;
 mod token;
 mod video_encoder; // VP9 encoder from videocall-cli
 mod video_producer;
 mod webtransport_client;
 
+use anyhow::Context;
 use audio_producer::AudioProducer;
 use config::{BotConfig, ClientConfig};
-// Removed unused Arc import
+use gif_clip::GifClip;
+use std::sync::Arc;
 use std::time::Duration;
 use token::RoomTokenSigner;
 use tokio::sync::mpsc;
 use tokio::time;
 use tracing::{error, info, warn};
-use video_producer::VideoProducer;
+use video_producer::{VideoProducer, VideoSettings, VideoSource, VIDEO_HEIGHT, VIDEO_WIDTH};
 use webtransport_client::WebTransportClient;
 
 #[tokio::main]
@@ -54,24 +58,70 @@ async fn main() -> anyhow::Result<()> {
     let ramp_up_delay = Duration::from_millis(config.ramp_up_delay_ms.unwrap_or(1000));
     let insecure = config.insecure.unwrap_or(false);
 
+    let video_bitrate_kbps = config.video_bitrate_kbps();
+
     if insecure {
         warn!("WARNING: Certificate verification disabled - connection is insecure!");
+    }
+
+    // Decode every client's GIF before any client connects, so a bad file
+    // stops the bot at startup.
+    let mut clips = Vec::with_capacity(config.clients.len());
+    for client_config in &config.clients {
+        let clip = match (&client_config.video, client_config.enable_video) {
+            (Some(path), true) => {
+                let clip = GifClip::load(path, VIDEO_WIDTH, VIDEO_HEIGHT)
+                    .with_context(|| format!("client {}", client_config.user_id))?;
+                info!(
+                    "Loaded {} ({} frames, {} ms loop) for {}",
+                    path.display(),
+                    clip.frame_count(),
+                    clip.duration_ms(),
+                    client_config.user_id
+                );
+                Some(Arc::new(clip))
+            }
+            _ => None,
+        };
+        clips.push(clip);
     }
 
     // Start clients with linear ramp-up
     let mut client_handles = Vec::new();
     let total_clients = config.clients.len();
 
-    for (index, client_config) in config.clients.into_iter().enumerate() {
+    for (index, (client_config, clip)) in config.clients.into_iter().zip(clips).enumerate() {
         info!(
-            "Starting client {} ({}) - audio: {}, video: {}",
-            index, client_config.user_id, client_config.enable_audio, client_config.enable_video
+            "Starting client {} ({}, \"{}\") - audio: {}, video: {}",
+            index,
+            client_config.user_id,
+            client_config.display_name(),
+            client_config.enable_audio,
+            client_config.enable_video
         );
 
         let server_url_clone = server_url.clone();
         let signer = signer.clone();
+        let video_source = match clip {
+            Some(clip) => VideoSource::Clip(clip),
+            // The bundled JPEGs sit in the bot's working directory.
+            None => VideoSource::JpegSequence(".".to_string()),
+        };
+        let video_settings = VideoSettings {
+            fps: client_config.video_fps(),
+            bitrate_kbps: video_bitrate_kbps,
+        };
         let handle = tokio::spawn(async move {
-            if let Err(e) = run_client(client_config, server_url_clone, insecure, signer).await {
+            if let Err(e) = run_client(
+                client_config,
+                server_url_clone,
+                insecure,
+                signer,
+                video_source,
+                video_settings,
+            )
+            .await
+            {
                 error!("Client failed: {}", e);
             }
         });
@@ -104,6 +154,8 @@ async fn run_client(
     server_url: url::Url,
     insecure: bool,
     signer: RoomTokenSigner,
+    video_source: VideoSource,
+    video_settings: VideoSettings,
 ) -> anyhow::Result<()> {
     info!("Initializing client: {}", config.user_id);
 
@@ -143,10 +195,10 @@ async fn run_client(
 
     if config.enable_video {
         info!("Starting video producer for {}", config.user_id);
-        // Use local image directory (images are in current directory)
-        match VideoProducer::from_image_sequence(
+        match VideoProducer::new(
             config.user_id.clone(),
-            ".", // Images are in current directory (bot working dir)
+            video_source,
+            video_settings,
             packet_tx.clone(),
         ) {
             Ok(producer) => {

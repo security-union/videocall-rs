@@ -27,6 +27,9 @@ on:
       - 'bot/**'
       # CLI
       - 'videocall-cli/**'
+      - 'videocall-core/**'
+      - 'videocall-rate-control/**'
+      - 'videocall-meeting-client/**'
       - '.github/workflows/docker-build-check.yaml'
       # Nix build system
       - 'default.nix'

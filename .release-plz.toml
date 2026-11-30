@@ -22,6 +22,14 @@ publish = true
 changelog_update = true
 git_release_enable = true
 
+# The client's control logic as a checked state machine; published on its
+# own so clients outside this workspace can depend on it by version.
+[[package]]
+name = "videocall-core"
+publish = true
+changelog_update = true
+git_release_enable = true
+
 [[package]]
 name = "videocall-cli"
 publish = true
@@ -62,6 +70,15 @@ release = false
 
 [[package]]
 name = "meeting-api"
+publish = false
+changelog_update = false
+git_release_enable = false
+release = false
+
+# Production deploy tooling (pins, preflight, version gate). Built and run
+# by CI from the repo; never published or released.
+[[package]]
+name = "helm-image-pin"
 publish = false
 changelog_update = false
 git_release_enable = false

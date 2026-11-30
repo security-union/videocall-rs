@@ -64,7 +64,7 @@ impl JitterEstimator {
             // D(i, j) is the difference in transit times.
 
             // Difference in arrival times (R_j - R_i)
-            let arrival_diff = arrival_time_ms - self.last_arrival_time_ms;
+            let arrival_diff = arrival_time_ms.saturating_sub(self.last_arrival_time_ms);
 
             // Difference in "sending" times, using sequence number as a proxy for the RTP timestamp.
             let seq_diff = sequence_number - self.last_sequence_number;

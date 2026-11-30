@@ -130,10 +130,9 @@ pub const AUDIO_QUALITY: AudioQualityTier = AudioQualityTier {
 // Keyframe & Error Recovery
 // ---------------------------------------------------------------------------
 
-/// Camera periodic keyframe spacing (seconds). Converted to encoded frames
-/// at the current tier's frame rate, so every tier keeps the same spacing in
-/// time (150 frames at 30 fps).
-pub const CAMERA_KEYFRAME_INTERVAL_SECS: f64 = 5.0;
+/// Camera periodic keyframe spacing (seconds); defined next to the camera
+/// rate control it belongs to.
+pub use videocall_rate_control::client::CAMERA_KEYFRAME_INTERVAL_SECS;
 
 /// Screen share keyframe interval (frames).
 /// Periodic keyframes ensure recovery from packet loss on screen share streams.
@@ -228,9 +227,8 @@ pub const HEARTBEAT_KEEPALIVE_INTERVAL_MS: u32 = 5000;
 pub const VAD_POLL_INTERVAL_MS: u32 = 50;
 
 /// Period of the diagnostics report every viewer sends about each stream it
-/// receives (milliseconds). Also the report period the camera rate control
-/// is built around (`videocall-rate-control`'s report interval).
-pub const DIAGNOSTICS_REPORT_INTERVAL_MS: u64 = 500;
+/// receives (milliseconds); defined next to the rate control built around it.
+pub use videocall_rate_control::client::DIAGNOSTICS_REPORT_INTERVAL_MS;
 
 /// RTT probe interval during server election (milliseconds).
 pub const RTT_PROBE_ELECTION_INTERVAL_MS: u64 = 200;

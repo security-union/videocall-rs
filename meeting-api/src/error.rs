@@ -64,6 +64,46 @@ impl AppError {
         Self::new(StatusCode::CONFLICT, APIError::meeting_exists(meeting_id))
     }
 
+    pub fn device_option_not_allowed(field: &str) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            APIError::device_option_not_allowed(field),
+        )
+    }
+
+    pub fn too_many_open_meetings(max: i64) -> Self {
+        Self::new(StatusCode::CONFLICT, APIError::too_many_open_meetings(max))
+    }
+
+    /// The requested display name breaks the shared name rule; `detail` is the
+    /// validator's user-facing message.
+    pub fn invalid_display_name(detail: String) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            APIError {
+                code: "INVALID_DISPLAY_NAME".to_string(),
+                message: detail,
+                engineering_error: None,
+            },
+        )
+    }
+
+    /// The display name is valid but looks like the meeting host's. A separate
+    /// code from `INVALID_DISPLAY_NAME` because the name is fine in other
+    /// meetings, so clients keep it saved.
+    pub fn display_name_lookalike() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            APIError {
+                code: "DISPLAY_NAME_LOOKALIKE".to_string(),
+                message: "This name looks too much like the host's name. Please add an initial \
+                          or use a different name."
+                    .to_string(),
+                engineering_error: None,
+            },
+        )
+    }
+
     pub fn meeting_not_found(meeting_id: &str) -> Self {
         Self::new(
             StatusCode::NOT_FOUND,

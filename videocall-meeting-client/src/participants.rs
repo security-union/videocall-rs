@@ -52,9 +52,36 @@ impl MeetingApiClient {
         &self,
         meeting_id: &str,
     ) -> Result<ParticipantStatusResponse, ApiError> {
-        let path = format!("/api/v1/meetings/{meeting_id}/status");
-        let response = self.get(&path).send().await?;
+        let response = self.status_request(meeting_id, None).send().await?;
         parse_api_response(response).await
+    }
+
+    /// [`get_status`](Self::get_status) for a device session, with
+    /// `display_name` sent as `?display_name=` to name this session's
+    /// `room_token`. The stored participant row is not renamed, and the server
+    /// honours the name only if the caller hosts or it equals the name the
+    /// caller was admitted under.
+    #[cfg(feature = "device-session")]
+    pub async fn get_status_as(
+        &self,
+        meeting_id: &str,
+        display_name: Option<&str>,
+    ) -> Result<ParticipantStatusResponse, ApiError> {
+        let response = self.status_request(meeting_id, display_name).send().await?;
+        parse_api_response(response).await
+    }
+
+    /// The `GET /status` request, with `display_name` URL-encoded in the query.
+    fn status_request(
+        &self,
+        meeting_id: &str,
+        display_name: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let request = self.get(&format!("/api/v1/meetings/{meeting_id}/status"));
+        match display_name {
+            Some(name) => request.query(&[("display_name", name)]),
+            None => request,
+        }
     }
 
     /// Fetch a fresh room access token for the given meeting.
@@ -63,11 +90,18 @@ impl MeetingApiClient {
     /// extracts and returns just the `room_token` string. Returns an error
     /// if the participant is not admitted or the token is missing.
     pub async fn refresh_room_token(&self, meeting_id: &str) -> Result<String, ApiError> {
-        let status = self.get_status(meeting_id).await?;
-        status.room_token.ok_or_else(|| ApiError::ServerError {
-            status: 200,
-            body: "Admitted but no room token in response".to_string(),
-        })
+        room_token(self.get_status(meeting_id).await?)
+    }
+
+    /// [`refresh_room_token`](Self::refresh_room_token) for a token that
+    /// carries `display_name` (see [`get_status_as`](Self::get_status_as)).
+    #[cfg(feature = "device-session")]
+    pub async fn refresh_room_token_as(
+        &self,
+        meeting_id: &str,
+        display_name: Option<&str>,
+    ) -> Result<String, ApiError> {
+        room_token(self.get_status_as(meeting_id, display_name).await?)
     }
 
     /// Leave a meeting. Updates participant status to `"left"`.
@@ -97,5 +131,43 @@ impl MeetingApiClient {
         let path = format!("/api/v1/meetings/{meeting_id}/participants");
         let response = self.get(&path).send().await?;
         parse_api_response(response).await
+    }
+}
+
+/// The `room_token` of an admitted status, or an error if there is none.
+fn room_token(status: ParticipantStatusResponse) -> Result<String, ApiError> {
+    status.room_token.ok_or_else(|| ApiError::ServerError {
+        status: 200,
+        body: "Admitted but no room token in response".to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{AuthMode, MeetingApiClient};
+
+    /// The name is URL-encoded in `?display_name=`; without one there is no query.
+    #[test]
+    fn the_status_request_carries_the_session_name() {
+        let client = MeetingApiClient::new("http://api.test", AuthMode::Cookie);
+        let url = |name| {
+            client
+                .status_request("m-1", name)
+                .build()
+                .expect("builds")
+                .url()
+                .clone()
+        };
+        assert_eq!(
+            url(None).as_str(),
+            "http://api.test/api/v1/meetings/m-1/status"
+        );
+        let named = url(Some("José O'Neil & co"));
+        let pairs: Vec<(String, String)> = named.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            vec![("display_name".to_string(), "José O'Neil & co".to_string())],
+            "{named}"
+        );
     }
 }

@@ -56,9 +56,10 @@ pub async fn upsert_host(
         .await
 }
 
-/// Admit the meeting creator joining through the CLI. Unlike [`upsert_host`], never grants
-/// host: an existing row keeps its `is_host` and `display_name`.
-pub async fn upsert_creator_via_cli(
+/// Admit the meeting creator joining through the CLI as host. Unlike [`upsert_host`], an
+/// existing row keeps its `display_name` and `admitted_at`: the row is shared with the
+/// user's browser session, which the terminal must not rename.
+pub async fn upsert_host_via_cli(
     pool: &DbPool,
     meeting_id: i32,
     user_id: &str,
@@ -67,9 +68,9 @@ pub async fn upsert_creator_via_cli(
     let query = format!(
         r#"
         INSERT INTO meeting_participants (meeting_id, user_id, status, is_host, display_name, admitted_at)
-        VALUES ($1, $2, 'admitted', FALSE, $3, {SQL_NOW})
+        VALUES ($1, $2, 'admitted', TRUE, $3, {SQL_NOW})
         ON CONFLICT (meeting_id, user_id)
-        DO UPDATE SET status = 'admitted',
+        DO UPDATE SET status = 'admitted', is_host = TRUE,
                       admitted_at = COALESCE(meeting_participants.admitted_at, {SQL_NOW}),
                       left_at = NULL,
                       updated_at = {SQL_NOW},

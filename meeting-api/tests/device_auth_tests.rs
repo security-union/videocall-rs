@@ -150,11 +150,8 @@ async fn rejected_credentials_get_401() {
 async fn device_token_forbidden_on_browser_only_routes() {
     let pool = get_test_pool().await;
     let state = build_state(pool.clone());
-    let room = "dev-auth-forbid";
     let device = insert_device(&pool, &unique_user(), Fixture::Live).await;
     let sibling = insert_device(&pool, &device.user_id, Fixture::Live).await;
-    // The device's user owns the meeting, so only the credential type decides.
-    create_meeting(&pool, room, &device.user_id, true).await;
 
     let session =
         meeting_api::token::generate_session_token(TEST_JWT_SECRET, &device.user_id, "Bee", 3600)
@@ -177,30 +174,11 @@ async fn device_token_forbidden_on_browser_only_routes() {
         "confirm": true,
     })
     .to_string();
-    let email = r#"{"email":"x@y"}"#;
+    // Every meeting, participant and waiting-room route accepts a device
+    // (device_host_actions_tests.rs).
     let cases: Vec<(&str, String, Option<&str>)> = vec![
         ("GET", "/profile".into(), None),
         ("GET", "/session".into(), None),
-        (
-            "PATCH",
-            format!("/api/v1/meetings/{room}"),
-            Some(r#"{"waiting_room_enabled":false}"#),
-        ),
-        ("DELETE", format!("/api/v1/meetings/{room}"), None),
-        ("POST", format!("/api/v1/meetings/{room}/end"), None),
-        ("GET", format!("/api/v1/meetings/{room}/participants"), None),
-        ("GET", format!("/api/v1/meetings/{room}/waiting"), None),
-        (
-            "POST",
-            format!("/api/v1/meetings/{room}/admit"),
-            Some(email),
-        ),
-        ("POST", format!("/api/v1/meetings/{room}/admit-all"), None),
-        (
-            "POST",
-            format!("/api/v1/meetings/{room}/reject"),
-            Some(email),
-        ),
         (
             "POST",
             "/api/v1/devices/authorizations".into(),
@@ -220,21 +198,16 @@ async fn device_token_forbidden_on_browser_only_routes() {
         let body: Value = response_json(resp).await;
         assert_eq!(body["result"]["code"], "BROWSER_SESSION_REQUIRED");
     }
-    assert_eq!(
-        meeting(&pool, room).await.unwrap().state.as_deref(),
-        Some("active")
-    );
     let live = db::devices::count_live_devices(&pool, &device.user_id, Utc::now()).await;
     assert_eq!(live.unwrap(), 2);
     assert_eq!(codes_of(&pool, &device.user_id).await, 0);
 
     delete_device_data(&pool, &[&device.user_id]).await;
-    cleanup_test_data(&pool, room).await;
 }
 
 #[tokio::test]
 #[serial]
-async fn cli_device_never_hosts() {
+async fn cli_creator_hosts_like_a_browser() {
     let pool = get_test_pool().await;
     let state = build_state(pool.clone());
     let room = "dev-auth-creator";
@@ -259,13 +232,13 @@ async fn cli_device_never_hosts() {
 
     // Starting an idle meeting from the CLI is in device_create_meeting_tests.rs.
     create_meeting(&pool, room, &device.user_id, true).await;
-    let host_name_before = meeting(&pool, room).await.unwrap().host_display_name;
     let result = ok(send(&state, join()).await).await;
     assert_eq!(result["status"], "admitted");
-    assert_eq!(result["is_host"], false);
+    assert_eq!(result["is_host"], true);
     let claims = room_token_claims(&result);
-    assert!(!claims.is_host);
+    assert!(claims.is_host);
     assert_eq!(claims.sub, device.user_id);
+    assert_eq!(claims.display_name, "pi");
     let is_host: bool = sqlx::query_scalar(
         "SELECT p.is_host FROM meeting_participants p JOIN meetings m ON m.id = p.meeting_id \
          WHERE m.room_id = $1 AND p.user_id = $2",
@@ -275,16 +248,20 @@ async fn cli_device_never_hosts() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(!is_host);
+    assert!(is_host);
     assert_eq!(
-        meeting(&pool, room).await.unwrap().host_display_name,
-        host_name_before
+        meeting(&pool, room)
+            .await
+            .unwrap()
+            .host_display_name
+            .as_deref(),
+        Some("pi")
     );
     let status_uri = format!("/api/v1/meetings/{room}/status");
     let status = bearer("GET", &status_uri, &device.token());
     let result = ok(send(&state, status.body(Body::empty()).unwrap()).await).await;
-    assert_eq!(result["is_host"], false);
-    assert!(!room_token_claims(&result).is_host);
+    assert_eq!(result["is_host"], true);
+    assert!(room_token_claims(&result).is_host);
 
     let leave = bearer(
         "POST",

@@ -92,8 +92,7 @@ impl APIError {
         Self {
             code: "TOO_MANY_OPEN_MEETINGS".to_string(),
             message: format!(
-                "You have {max} meetings that haven't ended. End or delete one in a browser, \
-                 then try again."
+                "You have {max} meetings that haven't ended. End or delete one, then try again."
             ),
             engineering_error: None,
         }

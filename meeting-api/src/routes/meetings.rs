@@ -28,7 +28,7 @@ use videocall_meeting_types::{
     },
 };
 
-use crate::auth::{AuthUser, AuthVia, CliOrBrowserUser};
+use crate::auth::{AuthVia, CliOrBrowserUser};
 use crate::db::{meetings as db_meetings, participants as db_participants};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -68,8 +68,8 @@ fn generate_meeting_id() -> String {
 
 /// POST /api/v1/meetings
 ///
-/// A CLI device may not set a password, attendees or turn the waiting room off, and is
-/// capped at [`CLI_MAX_OPEN_MEETINGS`].
+/// A CLI device may not set a password or attendees, and is capped at
+/// [`CLI_MAX_OPEN_MEETINGS`].
 pub async fn create_meeting(
     State(state): State<AppState>,
     CliOrBrowserUser {
@@ -93,8 +93,6 @@ pub async fn create_meeting(
             Some("password")
         } else if !body.attendees.is_empty() {
             Some("attendees")
-        } else if body.waiting_room_enabled == Some(false) {
-            Some("waiting_room_enabled = false")
         } else {
             None
         };
@@ -242,7 +240,7 @@ pub async fn get_meeting(
 /// DELETE /api/v1/meetings/{meeting_id}
 pub async fn delete_meeting(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    CliOrBrowserUser { user_id, .. }: CliOrBrowserUser,
     Path(meeting_id): Path<String>,
 ) -> Result<Json<APIResponse<DeleteMeetingResponse>>, AppError> {
     // Check the meeting exists first to distinguish 404 from 403.
@@ -264,7 +262,7 @@ pub async fn delete_meeting(
 /// POST /api/v1/meetings/{meeting_id}/end
 pub async fn end_meeting_handler(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    CliOrBrowserUser { user_id, .. }: CliOrBrowserUser,
     Path(meeting_id): Path<String>,
 ) -> Result<Json<APIResponse<MeetingInfoResponse>>, AppError> {
     let meeting = db_meetings::get_by_room_id(&state.db, &meeting_id)
@@ -330,7 +328,7 @@ pub async fn end_meeting_handler(
 /// PATCH /api/v1/meetings/{meeting_id}
 pub async fn update_meeting(
     State(state): State<AppState>,
-    AuthUser { user_id, .. }: AuthUser,
+    CliOrBrowserUser { user_id, .. }: CliOrBrowserUser,
     Path(meeting_id): Path<String>,
     Json(body): Json<UpdateMeetingRequest>,
 ) -> Result<Json<APIResponse<MeetingInfoResponse>>, AppError> {

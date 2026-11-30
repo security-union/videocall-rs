@@ -11,25 +11,26 @@
  * at your option.
  */
 
-//! OAuth request and user storage queries.
+//! OAuth request storage queries. The user and identity writes of a login
+//! are in [`crate::db::identities`].
 //!
 //! Shared across the PostgreSQL and SQLite backends. `$N` placeholders are
-//! parsed natively by both sqlx drivers, so the query strings are identical;
-//! the current-timestamp expression comes from [`crate::db::SQL_NOW`].
+//! parsed natively by both sqlx drivers, so the query strings are identical.
 
 use chrono::{Duration, Utc};
 
-use crate::db::{DbPool, OAuthRequestRow, SQL_NOW};
+use crate::db::{DbPool, OAuthRequestRow};
 
 /// How long an IdP leg (`/login` → `/login/callback`) may take before its
 /// stored PKCE/CSRF state is treated as abandoned.
 pub const OAUTH_REQUEST_TTL_SECS: i64 = 600;
 
 /// Store a new OAuth request (PKCE + CSRF state + optional nonce + the hash
-/// of the browser binding) for later retrieval in the callback, and delete
+/// of the browser binding + the provider) for later retrieval in the callback, and delete
 /// abandoned ones so the table cannot grow without bound. The delete uses the
 /// `created_at` index and only ever finds the rows that expired since the
 /// previous login.
+#[allow(clippy::too_many_arguments)]
 pub async fn store_oauth_request(
     pool: &DbPool,
     pkce_challenge: &str,
@@ -38,14 +39,15 @@ pub async fn store_oauth_request(
     return_to: Option<&str>,
     nonce: Option<&str>,
     browser_binding_hash: &str,
+    provider: &str,
 ) -> Result<(), sqlx::Error> {
     let now = Utc::now();
     sqlx::query(
         r#"
         INSERT INTO oauth_requests
             (pkce_challenge, pkce_verifier, csrf_state, return_to, nonce, created_at,
-             browser_binding_hash)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+             browser_binding_hash, provider)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         "#,
     )
     .bind(pkce_challenge)
@@ -55,6 +57,7 @@ pub async fn store_oauth_request(
     .bind(nonce)
     .bind(now)
     .bind(browser_binding_hash)
+    .bind(provider)
     .execute(pool)
     .await?;
     // Best effort: a failed cleanup must never fail the login itself.
@@ -81,37 +84,11 @@ pub async fn fetch_oauth_request(
     let row = sqlx::query_as::<_, OAuthRequestRow>(
         "DELETE FROM oauth_requests WHERE csrf_state = $1 \
          RETURNING pkce_challenge, pkce_verifier, csrf_state, return_to, nonce, created_at, \
-           browser_binding_hash",
+           browser_binding_hash, provider",
     )
     .bind(csrf_state)
     .fetch_optional(pool)
     .await?;
     let cutoff = Utc::now() - Duration::seconds(OAUTH_REQUEST_TTL_SECS);
     Ok(row.filter(|r| r.created_at.is_some_and(|t| t >= cutoff)))
-}
-
-/// Upsert a user after successful OAuth login.
-pub async fn upsert_user(
-    pool: &DbPool,
-    email: &str,
-    name: &str,
-    access_token: &str,
-    refresh_token: Option<&str>,
-) -> Result<(), sqlx::Error> {
-    let query = format!(
-        r#"
-        INSERT INTO users (email, name, access_token, refresh_token, created_at, last_login)
-        VALUES ($1, $2, $3, $4, {SQL_NOW}, {SQL_NOW})
-        ON CONFLICT (email)
-        DO UPDATE SET access_token = $3, refresh_token = $4, name = $2, last_login = {SQL_NOW}
-        "#
-    );
-    sqlx::query(&query)
-        .bind(email)
-        .bind(name)
-        .bind(access_token)
-        .bind(refresh_token)
-        .execute(pool)
-        .await?;
-    Ok(())
 }

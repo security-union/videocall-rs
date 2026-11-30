@@ -38,6 +38,10 @@ meeting-api:
     - name: CORS_ALLOWED_ORIGIN
       value: "https://app.videocall.rs"
     # --- OAuth / OIDC ---
+    # Single provider (Google) via the unprefixed OAUTH_* below. To add a second
+    # provider, switch to OAUTH_PROVIDERS=google,<name> with OAUTH_GOOGLE_* and
+    # OAUTH_<NAME>_* entries (google first); see the commented example in
+    # helm/meeting-api/values.yaml and docs/OAUTH_HELM_CONFIGURATION.md.
     - name: OAUTH_CLIENT_ID
       valueFrom:
         secretKeyRef:

@@ -25,11 +25,75 @@
     overflow-wrap: anywhere;
   }
 
+  .login-header {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .login-subtitle {
+    margin: 0;
+    font: var(--text-subheadline);
+    color: var(--color-label-secondary);
+    text-align: center;
+  }
+
   .login-footer {
     margin: 0;
     font: var(--text-footnote);
     color: var(--color-label-secondary);
     text-align: center;
+  }
+
+  /* The provider buttons. An "OR" divider and the email field go after this
+     stack in the card later, so it is its own block. */
+  .login-providers {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+  }
+
+  /* Holds one button's place while the provider list loads. Static on
+     purpose: no shimmer to animate on a slow phone. */
+  .login-provider-skeleton {
+    min-height: var(--size-control-lg);
+    border-radius: var(--radius-capsule);
+    background-color: var(--color-fill-tertiary);
+  }
+
+  .login-providers-status {
+    margin: 0;
+    font: var(--text-footnote);
+    color: var(--color-label-secondary);
+    text-align: center;
+  }
+
+  /* A refused sign-in. The border is transparent until forced colors draw
+     it, where the tint alone would vanish. */
+  .login-error {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background-color: var(--color-danger-tint);
+    color: var(--color-label);
+    font: var(--text-subheadline);
+    text-align: start;
+  }
+
+  .login-error svg {
+    flex: none;
+    width: var(--size-icon-sm);
+    height: var(--size-icon-sm);
+    /* Line the icon up with the first line of text. */
+    margin-top: 0.1em;
+    color: var(--color-danger);
+  }
+
+  .login-error p {
+    margin: 0;
   }
 
   .gsi-material-button,
@@ -50,5 +114,43 @@
     display: block;
     width: 100%;
     height: 100%;
+  }
+
+  /* Google's custom-button rules
+     (developers.google.com/identity/branding-guidelines): light theme is a
+     #FFFFFF fill, #747775 1px stroke and #1F1F1F text; dark theme is #131314,
+     #8E918F and #E3E3E3. These are Google's brand values, not theme tokens,
+     the same exception the logo's own colors make. Height, radius and type
+     stay the app's so the stack lines up. */
+  .gsi-material-button {
+    --btn-bg: #FFFFFF;
+    --btn-fg: #1F1F1F;
+    border-color: #747775;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not(.theme-light) .gsi-material-button {
+      --btn-bg: #131314;
+      --btn-fg: #E3E3E3;
+      border-color: #8E918F;
+    }
+  }
+
+  .theme-dark .gsi-material-button {
+    --btn-bg: #131314;
+    --btn-fg: #E3E3E3;
+    border-color: #8E918F;
+  }
+
+  /* Phones narrower than 360px (a 320px iPhone SE): less card and button
+     padding so "Continue with Google" stays on one line. */
+  @media (max-width: 359.98px) {
+    .login-card {
+      padding: var(--space-4);
+    }
+
+    .login-providers .btn {
+      padding-inline: var(--space-4);
+    }
   }
 }

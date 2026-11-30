@@ -16,13 +16,65 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::error::AppError;
+
+/// The two `iss` values Google documents for its ID tokens.
+pub const GOOGLE_ISSUERS: [&str; 2] = ["https://accounts.google.com", "accounts.google.com"];
+
+/// Whether `issuer` is Google, in either documented form.
+pub fn is_google_issuer(issuer: &str) -> bool {
+    GOOGLE_ISSUERS.contains(&issuer)
+}
+
+/// The one form of `issuer` stored in `identities.issuer` and
+/// `users.legacy_issuer`. Google's two documented forms both map to
+/// `https://accounts.google.com`, so flipping `OAUTH_ISSUER` between them
+/// doesn't make every Google user look new. Any other issuer is kept as is.
+pub fn canonical_issuer(issuer: &str) -> &str {
+    if is_google_issuer(issuer) {
+        GOOGLE_ISSUERS[0]
+    } else {
+        issuer
+    }
+}
+
+/// Time allowed to open a connection to the identity provider. A TLS
+/// handshake over a 300 ms mobile link takes about a second, so five leaves
+/// room for a slow network without letting a dead host hold a login open.
+pub const IDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Time allowed for a whole request to the identity provider, body
+/// included. The user is staring at a redirect while this runs; past 15 s a
+/// stalled provider should turn into an error they can retry, not a page
+/// that never loads. Constants rather than settings: nobody should need to
+/// tune them, and a knob would be one more thing to get wrong.
+pub const IDP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The HTTP client for every call to the identity provider: discovery,
+/// JWKS, token exchange and UserInfo.
+pub fn idp_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(IDP_CONNECT_TIMEOUT)
+        .timeout(IDP_REQUEST_TIMEOUT)
+        .build()
+        .expect("reqwest client with only timeouts set always builds")
+}
+
+/// The `iss` values an ID token from the configured `issuer` may carry:
+/// both of Google's documented forms for Google, else exactly `issuer`.
+pub fn accepted_issuers(issuer: &str) -> Vec<&str> {
+    if is_google_issuer(issuer) {
+        GOOGLE_ISSUERS.to_vec()
+    } else {
+        vec![issuer]
+    }
+}
 
 /// Minimum interval between JWKS refreshes (5 minutes).
 const JWKS_REFRESH_INTERVAL_SECS: u64 = 300;
@@ -34,12 +86,22 @@ const JWKS_REFRESH_INTERVAL_SECS: u64 = 300;
 /// Claims extracted from an OIDC ID token JWT.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct IdTokenClaims {
+    /// Standard OIDC `sub`: the issuer's stable identifier for the user.
+    /// Required; a token without it fails to decode.
+    pub sub: String,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
     pub name: String,
-    #[serde(default)]
+    /// `true`, `false`, or absent. Apple sends `"true"`/`"false"` strings.
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub email_verified: Option<bool>,
+    /// Apple: the address is a private relay address. Bool or string.
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub is_private_email: Option<bool>,
+    /// Google: the Workspace domain of the account, absent for consumer accounts.
+    #[serde(default)]
+    pub hd: Option<String>,
     #[serde(default)]
     pub given_name: Option<String>,
     #[serde(default)]
@@ -56,6 +118,30 @@ pub struct IdTokenClaims {
     /// Expiration time (Unix timestamp).
     #[serde(default)]
     pub exp: Option<u64>,
+}
+
+/// Deserialize a boolean claim sent either as a JSON bool or as the string
+/// `"true"`/`"false"` (case-insensitive). `null` reads as absent; anything
+/// else is an error, so a malformed token fails to decode.
+fn lenient_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolOrString {
+        Bool(bool),
+        String(String),
+    }
+    match Option::<BoolOrString>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(BoolOrString::Bool(value)) => Ok(Some(value)),
+        Some(BoolOrString::String(value)) if value.eq_ignore_ascii_case("true") => Ok(Some(true)),
+        Some(BoolOrString::String(value)) if value.eq_ignore_ascii_case("false") => Ok(Some(false)),
+        Some(BoolOrString::String(value)) => Err(serde::de::Error::custom(format!(
+            "expected a boolean or \"true\"/\"false\", got {value:?}"
+        ))),
+    }
 }
 
 impl IdTokenClaims {
@@ -79,6 +165,8 @@ impl IdTokenClaims {
 /// Endpoints discovered from an OIDC provider's `.well-known/openid-configuration`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OidcEndpoints {
+    /// Must equal the configured issuer (OIDC Discovery 4.3).
+    pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     #[serde(default)]
@@ -88,12 +176,17 @@ pub struct OidcEndpoints {
 }
 
 /// Fetch OIDC discovery document from `{issuer}/.well-known/openid-configuration`.
-pub async fn discover_oidc_endpoints(issuer: &str) -> Result<OidcEndpoints, AppError> {
+pub async fn discover_oidc_endpoints(
+    http: &reqwest::Client,
+    issuer: &str,
+) -> Result<OidcEndpoints, AppError> {
     let url = format!(
         "{}/.well-known/openid-configuration",
         issuer.trim_end_matches('/')
     );
-    let resp = reqwest::get(&url)
+    let resp = http
+        .get(&url)
+        .send()
         .await
         .map_err(|e| AppError::internal(&format!("OIDC discovery request failed: {e}")))?;
 
@@ -144,6 +237,7 @@ struct JwksDocument {
 pub struct JwksCache {
     keys: RwLock<HashMap<String, (Algorithm, DecodingKey)>>,
     jwks_url: String,
+    http: reqwest::Client,
     last_refresh: RwLock<Instant>,
 }
 
@@ -154,14 +248,17 @@ impl JwksCache {
         Arc::new(Self {
             keys: RwLock::new(keys),
             jwks_url: String::new(),
+            http: idp_http_client(),
             last_refresh: RwLock::new(Instant::now()),
         })
     }
 
-    pub fn new(jwks_url: String) -> Arc<Self> {
+    /// A cache that fetches `jwks_url` with `http` (see [`idp_http_client`]).
+    pub fn new(jwks_url: String, http: reqwest::Client) -> Arc<Self> {
         Arc::new(Self {
             keys: RwLock::new(HashMap::new()),
             jwks_url,
+            http,
             // Set to epoch-ish so the first request triggers a refresh.
             last_refresh: RwLock::new(
                 Instant::now() - std::time::Duration::from_secs(JWKS_REFRESH_INTERVAL_SECS + 1),
@@ -198,7 +295,10 @@ impl JwksCache {
             }
         }
 
-        let resp = reqwest::get(&self.jwks_url)
+        let resp = self
+            .http
+            .get(&self.jwks_url)
+            .send()
             .await
             .map_err(|e| AppError::internal(&format!("JWKS fetch failed: {e}")))?;
 
@@ -284,12 +384,13 @@ fn jwk_algorithm(jwk: &JwkEntry) -> Algorithm {
 /// Verify an ID token's signature and standard claims, returning the decoded claims.
 ///
 /// Validates: signature (via JWKS), `exp`, `aud` == `client_id`,
-/// optionally `iss` == `issuer`, optionally `nonce` == `expected_nonce`.
+/// `iss` is the configured `issuer` (either documented form for Google), the presence of `sub`, and `nonce` == `expected_nonce`
+/// when one is expected.
 pub async fn verify_and_decode_id_token(
     jwks: &JwksCache,
     id_token: &str,
     client_id: &str,
-    issuer: Option<&str>,
+    issuer: &str,
     expected_nonce: Option<&str>,
 ) -> Result<IdTokenClaims, AppError> {
     let header = decode_header(id_token)
@@ -304,10 +405,8 @@ pub async fn verify_and_decode_id_token(
 
     let mut validation = Validation::new(alg);
     validation.set_audience(&[client_id]);
-    if let Some(iss) = issuer {
-        validation.set_issuer(&[iss]);
-    }
-    // When issuer is None, validation.iss stays None — issuer check is skipped.
+    validation.set_issuer(&accepted_issuers(issuer));
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
     validation.validate_exp = true;
 
     let token_data = decode::<IdTokenClaims>(id_token, &key, &validation)
@@ -337,61 +436,96 @@ pub struct OAuthTokenResponse {
     pub access_token: String,
     #[serde(default)]
     pub id_token: Option<String>,
-    #[serde(default)]
-    pub refresh_token: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
 // Auth URL builder
 // ---------------------------------------------------------------------------
 
-/// Build an OAuth2 authorization URL with PKCE and optional nonce.
+/// Build `provider`'s authorization URL with PKCE, its `prompt` if any,
+/// and an optional nonce.
 pub fn build_auth_url(
-    auth_url: &str,
-    client_id: &str,
-    redirect_url: &str,
-    scopes: &str,
+    provider: &crate::config::OAuthConfig,
     code_challenge: &str,
     csrf_state: &str,
     nonce: Option<&str>,
 ) -> String {
+    let crate::config::OAuthConfig {
+        auth_url,
+        client_id,
+        redirect_url,
+        scopes,
+        prompt,
+        ..
+    } = provider;
     let mut url = format!(
         "{auth_url}?client_id={client_id}\
          &redirect_uri={redirect_url}\
          &response_type=code\
          &scope={scopes}\
-         &prompt=select_account\
          &code_challenge={code_challenge}\
          &code_challenge_method=S256\
          &state={csrf_state}"
     );
+    if let Some(prompt) = prompt.as_deref() {
+        let prompt: String = url::form_urlencoded::byte_serialize(prompt.as_bytes()).collect();
+        url.push_str(&format!("&prompt={prompt}"));
+    }
     if let Some(n) = nonce {
         url.push_str(&format!("&nonce={n}"));
     }
     url
 }
 
+/// Each provider's JWKS cache, by provider name, so a token is only ever
+/// checked against the keys of the provider its login started with.
+#[derive(Default)]
+pub struct JwksCaches(HashMap<String, Arc<JwksCache>>);
+
+impl JwksCaches {
+    /// A cache for every provider that has a JWKS URL.
+    pub fn for_providers(providers: &crate::config::OAuthProviders) -> Self {
+        let mut caches = Self::default();
+        for provider in providers.iter() {
+            if let Some(url) = &provider.jwks_url {
+                caches.insert(
+                    &provider.provider_name,
+                    JwksCache::new(url.clone(), provider.http.clone()),
+                );
+            }
+        }
+        caches
+    }
+
+    pub fn insert(&mut self, provider: &str, cache: Arc<JwksCache>) {
+        self.0.insert(provider.to_string(), cache);
+    }
+
+    /// The cache of `provider`, if it has one.
+    pub fn get(&self, provider: &str) -> Option<&JwksCache> {
+        self.0.get(provider).map(Arc::as_ref)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Token exchange
 // ---------------------------------------------------------------------------
 
-/// Exchange an authorization code for tokens. When a `JwksCache` is provided,
-/// the ID token is cryptographically verified; otherwise falls back to
-/// unverified base64 decode (for backward compatibility when JWKS is not configured).
+/// Exchange an authorization code for tokens and verify the ID token against
+/// the issuer's JWKS. There is no unverified path.
 #[allow(clippy::too_many_arguments)]
 pub async fn exchange_code_for_claims(
+    http: &reqwest::Client,
     redirect_url: &str,
     client_id: &str,
     client_secret: Option<&str>,
     code_verifier: &str,
     token_url: &str,
     authorization_code: &str,
-    jwks: Option<&JwksCache>,
-    issuer: Option<&str>,
+    jwks: &JwksCache,
+    issuer: &str,
     expected_nonce: Option<&str>,
 ) -> Result<(OAuthTokenResponse, IdTokenClaims), AppError> {
-    let client = reqwest::Client::new();
-
     let mut params = vec![
         ("grant_type", "authorization_code"),
         ("redirect_uri", redirect_url),
@@ -407,7 +541,7 @@ pub async fn exchange_code_for_claims(
         params.push(("client_secret", &secret_owned));
     }
 
-    let response = client
+    let response = http
         .post(token_url)
         .form(&params)
         .send()
@@ -434,36 +568,10 @@ pub async fn exchange_code_for_claims(
         .as_deref()
         .ok_or_else(|| AppError::internal("OAuth response missing id_token"))?;
 
-    let claims = if let Some(jwks) = jwks {
-        verify_and_decode_id_token(jwks, id_token, client_id, issuer, expected_nonce).await?
-    } else {
-        tracing::warn!(
-            "JWKS not configured — ID token signature, issuer, audience, and nonce are NOT verified. \
-             Set OAUTH_JWKS_URL or OAUTH_ISSUER to enable verification."
-        );
-        decode_id_token_claims_unverified(id_token)?
-    };
+    let claims =
+        verify_and_decode_id_token(jwks, id_token, client_id, issuer, expected_nonce).await?;
 
     Ok((token_response, claims))
-}
-
-/// Decode the claims from an ID token JWT **without** signature verification.
-/// Used as fallback when JWKS is not configured.
-fn decode_id_token_claims_unverified(id_token: &str) -> Result<IdTokenClaims, AppError> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
-
-    let parts: Vec<&str> = id_token.split('.').collect();
-    let claims_b64 = parts
-        .get(1)
-        .ok_or_else(|| AppError::internal("Invalid id_token format"))?;
-
-    let claims_bytes = URL_SAFE_NO_PAD
-        .decode(claims_b64)
-        .map_err(|e| AppError::internal(&format!("Failed to base64-decode id_token: {e}")))?;
-
-    serde_json::from_slice(&claims_bytes)
-        .map_err(|e| AppError::internal(&format!("Failed to parse id_token claims: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -473,8 +581,14 @@ fn decode_id_token_claims_unverified(id_token: &str) -> Result<IdTokenClaims, Ap
 /// Response from the OIDC UserInfo endpoint.
 #[derive(Debug, Deserialize)]
 pub struct UserInfoResponse {
+    /// Must equal the ID token's `sub` (OIDC Core 5.3.2) before anything in
+    /// this response is used.
+    #[serde(default)]
+    pub sub: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub email_verified: Option<bool>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -484,13 +598,13 @@ pub struct UserInfoResponse {
 }
 
 /// Fetch user info from the provider's UserInfo endpoint using the access token.
-/// Used as a fallback when the ID token lacks the `email` claim.
+/// Used when the ID token lacks `email` or `email_verified`.
 pub async fn fetch_userinfo(
+    http: &reqwest::Client,
     userinfo_url: &str,
     access_token: &str,
 ) -> Result<UserInfoResponse, AppError> {
-    let client = reqwest::Client::new();
-    let resp = client
+    let resp = http
         .get(userinfo_url)
         .bearer_auth(access_token)
         .send()
@@ -556,9 +670,12 @@ mod tests {
 
     fn base_claims() -> IdTokenClaims {
         IdTokenClaims {
+            sub: "google-sub-123".to_string(),
             email: Some("user@example.com".to_string()),
             name: "Test User".to_string(),
             email_verified: Some(true),
+            is_private_email: None,
+            hd: None,
             given_name: Some("Test".to_string()),
             family_name: Some("User".to_string()),
             nonce: Some("test-nonce-123".to_string()),
@@ -585,7 +702,7 @@ mod tests {
             &jwks,
             &token,
             "my-client-id",
-            Some("https://accounts.google.com"),
+            "https://accounts.google.com",
             Some("test-nonce-123"),
         )
         .await;
@@ -612,7 +729,7 @@ mod tests {
             &jwks,
             &token,
             "my-client-id",
-            Some("https://accounts.google.com"),
+            "https://accounts.google.com",
             Some("test-nonce-123"),
         )
         .await;
@@ -631,7 +748,7 @@ mod tests {
             &jwks,
             &token,
             "my-client-id",
-            Some("https://wrong-issuer.com"),
+            "https://wrong-issuer.com",
             Some("test-nonce-123"),
         )
         .await;
@@ -652,7 +769,7 @@ mod tests {
             &jwks,
             &token,
             "my-client-id",
-            Some("https://accounts.google.com"),
+            "https://accounts.google.com",
             Some("test-nonce-123"),
         )
         .await;
@@ -671,7 +788,7 @@ mod tests {
             &jwks,
             &token,
             "my-client-id",
-            Some("https://accounts.google.com"),
+            "https://accounts.google.com",
             Some("wrong-nonce"),
         )
         .await;
@@ -691,7 +808,7 @@ mod tests {
             &jwks,
             &token,
             "my-client-id",
-            Some("https://accounts.google.com"),
+            "https://accounts.google.com",
             Some("test-nonce-123"),
         )
         .await;
@@ -713,7 +830,7 @@ mod tests {
             &jwks,
             &token,
             "wrong-client-id",
-            Some("https://accounts.google.com"),
+            "https://accounts.google.com",
             Some("test-nonce-123"),
         )
         .await;
@@ -722,21 +839,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issuer_validation_skipped_when_none() {
+    async fn token_without_iss_rejected() {
         let (enc, dec, kid) = test_rsa_keypair();
         let jwks = test_jwks(&kid, Algorithm::RS256, dec);
-        let claims = base_claims();
+        let mut claims = base_claims();
+        claims.iss = None;
         let token = sign_token(&enc, &kid, &claims);
 
-        // Pass None for issuer — should skip issuer check.
-        let result =
-            verify_and_decode_id_token(&jwks, &token, "my-client-id", None, Some("test-nonce-123"))
-                .await;
+        let result = verify_and_decode_id_token(
+            &jwks,
+            &token,
+            "my-client-id",
+            "https://accounts.google.com",
+            Some("test-nonce-123"),
+        )
+        .await;
 
-        assert!(
-            result.is_ok(),
-            "should succeed when issuer validation is skipped"
-        );
+        assert!(result.is_err(), "a token without iss should be rejected");
+    }
+
+    #[tokio::test]
+    async fn token_without_sub_rejected() {
+        let (enc, dec, kid) = test_rsa_keypair();
+        let jwks = test_jwks(&kid, Algorithm::RS256, dec);
+        let mut payload = serde_json::to_value(base_claims()).unwrap();
+        payload.as_object_mut().unwrap().remove("sub");
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(kid.clone());
+        let token = encode(&header, &payload, &enc).unwrap();
+
+        let result = verify_and_decode_id_token(
+            &jwks,
+            &token,
+            "my-client-id",
+            "https://accounts.google.com",
+            Some("test-nonce-123"),
+        )
+        .await;
+
+        assert!(result.is_err(), "a token without sub should be rejected");
     }
 
     #[tokio::test]
@@ -751,7 +892,7 @@ mod tests {
             &jwks,
             &token,
             "my-client-id",
-            Some("https://accounts.google.com"),
+            "https://accounts.google.com",
             None,
         )
         .await;
@@ -774,7 +915,7 @@ mod tests {
             &jwks,
             &token,
             "my-client-id",
-            Some("https://accounts.google.com"),
+            "https://accounts.google.com",
             Some("test-nonce-123"),
         )
         .await;
@@ -832,19 +973,75 @@ mod tests {
     }
 
     #[test]
-    fn unverified_decode_extracts_claims() {
-        use base64::Engine;
-        // Build a fake JWT with valid base64 payload (no real signature).
-        let payload = serde_json::json!({
-            "email": "test@example.com",
-            "name": "Test",
-        });
-        let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(&payload).unwrap());
-        let fake_jwt = format!("eyJhbGciOiJSUzI1NiJ9.{payload_b64}.fakesig");
+    fn email_verified_accepts_bool_and_string() {
+        let decode =
+            |json: &str| serde_json::from_str::<IdTokenClaims>(json).map(|c| c.email_verified);
+        assert_eq!(
+            decode(r#"{"sub":"s","email_verified":true}"#).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            decode(r#"{"sub":"s","email_verified":false}"#).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            decode(r#"{"sub":"s","email_verified":"true"}"#).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            decode(r#"{"sub":"s","email_verified":"FALSE"}"#).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            decode(r#"{"sub":"s","email_verified":null}"#).unwrap(),
+            None
+        );
+        assert_eq!(decode(r#"{"sub":"s"}"#).unwrap(), None);
+        assert!(decode(r#"{"sub":"s","email_verified":"yes"}"#).is_err());
+        assert!(decode(r#"{"sub":"s","email_verified":1}"#).is_err());
+    }
 
-        let claims = decode_id_token_claims_unverified(&fake_jwt).unwrap();
-        assert_eq!(claims.email.as_deref(), Some("test@example.com"));
-        assert_eq!(claims.name, "Test");
+    #[test]
+    fn apple_and_google_extras_decode() {
+        let claims: IdTokenClaims =
+            serde_json::from_str(r#"{"sub":"s","is_private_email":"true","hd":"corp.example"}"#)
+                .unwrap();
+        assert_eq!(claims.is_private_email, Some(true));
+        assert_eq!(claims.hd.as_deref(), Some("corp.example"));
+    }
+
+    #[test]
+    fn claims_without_sub_do_not_decode() {
+        assert!(serde_json::from_str::<IdTokenClaims>(r#"{"email":"a@b.com"}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn google_accepts_both_documented_issuer_forms() {
+        let (enc, dec, kid) = test_rsa_keypair();
+        let jwks = test_jwks(&kid, Algorithm::RS256, dec);
+        for iss in GOOGLE_ISSUERS {
+            let mut claims = base_claims();
+            claims.iss = Some(iss.to_string());
+            let token = sign_token(&enc, &kid, &claims);
+            for configured in GOOGLE_ISSUERS {
+                let result =
+                    verify_and_decode_id_token(&jwks, &token, "my-client-id", configured, None)
+                        .await;
+                assert!(result.is_ok(), "iss {iss} with {configured} configured");
+            }
+        }
+        // Another issuer gets no such leniency.
+        let mut claims = base_claims();
+        claims.iss = Some("issuer.example".to_string());
+        let token = sign_token(&enc, &kid, &claims);
+        let result = verify_and_decode_id_token(
+            &jwks,
+            &token,
+            "my-client-id",
+            "https://issuer.example",
+            None,
+        )
+        .await;
+        assert!(result.is_err());
     }
 }

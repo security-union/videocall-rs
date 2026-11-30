@@ -29,6 +29,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use videocall_meeting_types::device as devices;
+use videocall_meeting_types::login;
 
 use crate::state::AppState;
 
@@ -89,6 +90,42 @@ pub async fn versions(State(state): State<AppState>) -> axum::Json<serde_json::V
     axum::Json(serde_json::json!({ "components": components }))
 }
 
+/// The CORS layer for `CORS_ALLOWED_ORIGIN`: an exact list, or with none
+/// the request's origin mirrored (development only: any site could make
+/// credentialed requests). `AllowOrigin::list` echoes back only the matched
+/// origin, so the header always holds one value as the spec requires.
+/// `allow_credentials(true)` requires explicit methods and headers (not *).
+///
+/// # Panics
+/// On an origin that isn't a valid header value; startup config.
+pub fn cors_layer(allowed_origins: &[String]) -> tower_http::cors::CorsLayer {
+    use axum::http::{header, HeaderValue, Method};
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+    CorsLayer::new()
+        .allow_origin(match allowed_origins {
+            [] => AllowOrigin::mirror_request(),
+            origins => AllowOrigin::list(origins.iter().map(|o| {
+                o.parse::<HeaderValue>()
+                    .expect("invalid CORS_ALLOWED_ORIGIN")
+            })),
+        })
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::PATCH,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::COOKIE,
+            header::ACCEPT,
+        ])
+        .allow_credentials(true)
+}
+
 /// Build the full application router with all meeting API routes.
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -96,8 +133,9 @@ pub fn router() -> Router<AppState> {
         .route("/version", get(version))
         .route("/api/v1/versions", get(versions))
         // OAuth / session
-        .route("/login", get(oauth::login))
-        .route("/login/callback", get(oauth::callback))
+        .route(login::LOGIN_PATH, get(oauth::login))
+        .route(login::LOGIN_CALLBACK_PATH, get(oauth::callback))
+        .route(login::LOGIN_PROVIDERS_PATH, get(oauth::login_providers))
         .route("/session", get(oauth::check_session))
         .route("/profile", get(oauth::get_profile))
         .route("/logout", get(oauth::logout))

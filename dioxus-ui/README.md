@@ -144,7 +144,7 @@ window.__APP_CONFIG = Object.freeze({
 
 - Rust stable with `wasm32-unknown-unknown` target
 - [Trunk](https://trunkrs.dev/) (`cargo install trunk`)
-- [wasm-bindgen-cli](https://rustwasm.github.io/wasm-bindgen/) (`cargo install wasm-bindgen-cli`)
+- [wasm-bindgen-cli](https://wasm-bindgen.github.io/wasm-bindgen/) (`cargo install wasm-bindgen-cli`)
 
 Or use the Nix devShell (includes all tools):
 
@@ -250,7 +250,7 @@ Some class names are selected by tests (`video-control-button`, `tooltip`, `clos
 
 ### Overview
 
-The test suite uses [`wasm-bindgen-test`](https://rustwasm.github.io/wasm-bindgen/wasm-bindgen-test/index.html) to run integration tests inside a real browser (Chrome via ChromeDriver). Tests render actual Dioxus components into the DOM, then assert on the resulting HTML elements, CSS classes, and text content.
+The test suite uses [`wasm-bindgen-test`](https://wasm-bindgen.github.io/wasm-bindgen/wasm-bindgen-test/index.html) to run integration tests inside a real browser (Chrome via ChromeDriver). Tests render actual Dioxus components into the DOM, then assert on the resulting HTML elements, CSS classes, and text content.
 
 ### Test Structure
 

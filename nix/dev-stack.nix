@@ -274,6 +274,10 @@ let
     }
   '';
 
+  # e2e signs in through the Google-styled button (OAUTH_PROVIDER defaults
+  # to "google" here, "" in the image).
+  e2eUiConfigBody = import ./ui-config.nix { oauthProviderDefault = "google"; };
+
   # Same runtime-config contract as the dioxus-ui image entrypoint, minus the
   # container: copy the release dist somewhere writable, generate config.js
   # from env, serve with caddy.
@@ -287,23 +291,7 @@ let
       cp -r ${packages.dioxus-ui-dist}/. "$ROOT"/
       chmod -R u+w "$ROOT"
       cat > "$ROOT/config.js" <<EOF
-      window.__APP_CONFIG = Object.freeze({
-        apiBaseUrl: "''${API_BASE_URL:-http://localhost:8081}",
-        wsUrl: "''${ACTIX_UI_BACKEND_URL:-ws://localhost:8080}",
-        webTransportHost: "''${WEBTRANSPORT_HOST:-https://127.0.0.1:4433}",
-        oauthEnabled: "''${ENABLE_OAUTH:-false}",
-        e2eeEnabled: "''${E2EE_ENABLED:-false}",
-        webTransportEnabled: "''${WEBTRANSPORT_ENABLED:-false}",
-        firefoxEnabled: "''${FIREFOX_ENABLED:-false}",
-        usersAllowedToStream: "''${USERS_ALLOWED_TO_STREAM:-}",
-        serverElectionPeriodMs: ''${SERVER_ELECTION_PERIOD_MS:-2000},
-        audioBitrateKbps: ''${AUDIO_BITRATE_KBPS:-65},
-        videoBitrateKbps: ''${VIDEO_BITRATE_KBPS:-100},
-        screenBitrateKbps: ''${SCREEN_BITRATE_KBPS:-100},
-        oauthProvider: "''${OAUTH_PROVIDER:-google}",
-        vadThreshold: ''${VAD_THRESHOLD:-0.02}
-      });
-      EOF
+      ${e2eUiConfigBody}EOF
       E2E_UI_ROOT="$ROOT" exec caddy run --config ${e2eCaddyfile} --adapter caddyfile
     '';
   };

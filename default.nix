@@ -4,6 +4,7 @@
 #   nix-build -A packages.websocket-server    -> one service binary (static Linux musl,
 #                                                also on macOS: a cross build)
 #   nix-build release.nix -A images.…         -> Docker images (see release.nix)
+#   imports = [ ./module.nix ];               -> NixOS module services.videocall
 #
 # Inputs are pinned by nixtamal (nix/tamal/); see docs/nix-architecture.md.
 { inputs ? import ./nix/tamal { }
@@ -25,9 +26,12 @@ let
   # NixOS VM tests (Linux only, need KVM): nix-build release.nix -A tests.<name>
   tests = {
     cli-device-enrollment = import ./nix/tests/cli-device-enrollment.nix { inherit p packages; };
+    single-box = import ./nix/tests/single-box.nix { inherit p; };
   };
 in
 {
   inherit shells packages images tests devStack e2eStack;
+  # NixOS module: services.videocall (docs/SELF_HOSTING_NIXOS.md)
+  nixosModules.default = ./nix/module.nix;
   inherit (p) pkgs pkgsLinux pkgsLinuxStatic muslTarget;
 }

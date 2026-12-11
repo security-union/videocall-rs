@@ -73,6 +73,7 @@ let
         "default.nix"
         "release.nix"
         "shell.nix"
+        "module.nix"
         "Makefile"
         ".gitignore"
       ]);
@@ -342,6 +343,14 @@ in
     cargoExtraArgs = "-p meeting-api --bin meeting-api";
     mainProgram = "meeting-api";
   };
+
+  # The dbmate tree as one derivation: PostgreSQL migrations in db/migrations
+  # (sqlite ones under sqlite/), schema dumps, startup.sh. The images' /app/dbmate
+  # and the NixOS module both use it. Its own source, not `src`, so editing a
+  # migration doesn't rebuild any Rust.
+  migrations = pkgs.runCommandLocal "videocall-migrations" { } ''
+    cp -r ${../dbmate} $out
+  '';
 
   bot = mkNativePackage {
     pname = "bot";

@@ -2,7 +2,7 @@
 # `make images`.
 { p, packages }:
 let
-  common = import ./common.nix { inherit p; };
+  common = import ./common.nix { inherit p packages; };
   inherit (p) pkgsLinuxStatic;
 
   images = {

@@ -72,3 +72,13 @@ pub const KEYFRAME_REQUEST_MAX_PER_SEC: u32 = 2;
 
 /// Time window (in milliseconds) for KEYFRAME_REQUEST rate limiting.
 pub const KEYFRAME_REQUEST_WINDOW_MS: u64 = 1000;
+
+// ---------------------------------------------------------------------------
+// Environment
+// ---------------------------------------------------------------------------
+
+lazy_static::lazy_static! {
+    /// `ACTIX_HOST`: IP address `websocket_server` binds to. Unset means
+    /// `0.0.0.0`; set `127.0.0.1` to keep it behind a local reverse proxy.
+    pub static ref ACTIX_HOST: Option<String> = std::env::var("ACTIX_HOST").ok();
+}

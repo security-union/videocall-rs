@@ -67,6 +67,9 @@ let
     }
   '';
 
+  # window.__APP_CONFIG from env (shared with e2eStack and the NixOS module).
+  uiConfigBody = import ../ui-config.nix { };
+
   # Runs as PID 1: write runtime config.js from env, then exec caddy. In k8s
   # the helm chart may mount config.js from a configmap (read-only) — skip the
   # env-generated one in that case instead of crashing.
@@ -78,23 +81,7 @@ let
     # the container runs as root, which passes the permission-bit test even on
     # a read-only mount. Probe by attempting the write itself.
     if ! { cat > "$CONFIG"; } 2>/dev/null <<EOF
-    window.__APP_CONFIG = Object.freeze({
-      apiBaseUrl: "''${API_BASE_URL:-http://localhost:8081}",
-      wsUrl: "''${ACTIX_UI_BACKEND_URL:-ws://localhost:8080}",
-      webTransportHost: "''${WEBTRANSPORT_HOST:-https://127.0.0.1:4433}",
-      oauthEnabled: "''${ENABLE_OAUTH:-false}",
-      e2eeEnabled: "''${E2EE_ENABLED:-false}",
-      webTransportEnabled: "''${WEBTRANSPORT_ENABLED:-false}",
-      firefoxEnabled: "''${FIREFOX_ENABLED:-false}",
-      usersAllowedToStream: "''${USERS_ALLOWED_TO_STREAM:-}",
-      serverElectionPeriodMs: ''${SERVER_ELECTION_PERIOD_MS:-2000},
-      audioBitrateKbps: ''${AUDIO_BITRATE_KBPS:-65},
-      videoBitrateKbps: ''${VIDEO_BITRATE_KBPS:-100},
-      screenBitrateKbps: ''${SCREEN_BITRATE_KBPS:-100},
-      oauthProvider: "''${OAUTH_PROVIDER:-}",
-      vadThreshold: ''${VAD_THRESHOLD:-0.02}
-    });
-    EOF
+    ${uiConfigBody}EOF
     then
       echo "config.js is read-only (mounted); keeping the mounted config"
     fi

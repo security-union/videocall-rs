@@ -5,7 +5,7 @@
 # pkgsCross issues (https://github.com/NixOS/nixpkgs/issues/266840).
 #
 #   $(nix-build release.nix -A images.<name> --no-out-link) | docker load
-{ p }:
+{ p, packages }:
 let
   inherit (p) pkgs pkgsLinux pkgsLinuxStatic;
 in
@@ -14,7 +14,7 @@ in
   # (mirrors `COPY /app/dbmate /app/dbmate` from the old Dockerfiles).
   dbmateFiles = pkgs.runCommand "dbmate-files" { } ''
     mkdir -p $out/app
-    cp -r ${../../dbmate} $out/app/dbmate
+    cp -r ${packages.migrations} $out/app/dbmate
   '';
 
   # /usr/bin compatibility symlinks for a list of packages' bin/ entries.

@@ -23,6 +23,7 @@
   - [Prerequisites](#prerequisites)
   - [Dev loop](#dev-loop-everything-native-hot-reload-zero-docker)
   - [Container images](#container-images-the-k8s-deliverable)
+  - [Self-hosting on NixOS](#self-hosting-on-nixos)
   - [OAuth (optional)](#oauth-optional)
   - [Nix build system](#nix-build-system)
 - [Runtime configuration (config.js)](#runtime-configuration-configjs)
@@ -67,7 +68,7 @@ For most server-mediated video use cases, yes. videocall.rs does not use WebRTC'
 
 ### Can I self-host it?
 
-Yes. The repository ships Helm charts for Kubernetes and a fully native local dev stack. Production container images are built reproducibly with Nix. See [Getting Started](#getting-started) and the [architecture document](https://github.com/security-union/videocall-rs/blob/main/docs/ARCHITECTURE.md).
+Yes. The repository ships a NixOS module for a single box ([Self-hosting on NixOS](#self-hosting-on-nixos)), Helm charts for Kubernetes, and a fully native local dev stack. Production container images are built reproducibly with Nix. See [Getting Started](#getting-started) and the [architecture document](https://github.com/security-union/videocall-rs/blob/main/docs/ARCHITECTURE.md).
 
 ### Does it work in the browser?
 
@@ -199,6 +200,10 @@ make images                   # all of them
 ```
 
 On Linux the images build natively; on macOS the service binaries are cross-compiled to `aarch64-unknown-linux-musl` with no VM and no remote builder. The first macOS build compiles a musl cross-toolchain (one-time, tens of minutes); after that it is cached in the Nix store.
+
+### Self-hosting on NixOS
+
+With one NixOS box and a domain, the module in `module.nix` runs the whole thing: meeting-api, both media servers, PostgreSQL, NATS, and Caddy with TLS. You bring an OIDC provider for login. The guide covers the config, DNS, ports, certificates and upgrades: [docs/SELF_HOSTING_NIXOS.md](https://github.com/security-union/videocall-rs/blob/main/docs/SELF_HOSTING_NIXOS.md).
 
 ### OAuth (optional)
 

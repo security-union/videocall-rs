@@ -1,0 +1,69 @@
+name: NixOS Single Box Test
+
+# PR gate: boot one NixOS VM with the services.videocall module
+# (nix/module.nix) and check migrations, meeting-api, both media servers,
+# Caddy routing and TLS, config.js, secrets handling and the loopback-only
+# fences. The test is defined in nix/tests/single-box.nix. The binaries are
+# the same `packages.*` derivations docker-build-check builds, so on a warm
+# cache they come from cachix.
+on:
+  pull_request:
+    paths:
+      # API (media servers), from docker-build-check
+      - 'actix-api/**'
+      - 'videocall-types/**'
+      - 'protobuf/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      # UI, from docker-build-check
+      - 'dioxus-ui/**'
+      - 'videocall-theme/**'
+      - 'videocall-client/**'
+      - 'videocall-codecs/**'
+      - 'neteq/**'
+      # UI path deps docker-build-check does not list
+      - 'videocall-diagnostics/**'
+      - 'videocall-transport/**'
+      - 'videocall-rate-control/**'
+      - 'videocall-meeting-client/**'
+      # meeting-api and migrations
+      - 'meeting-api/**'
+      - 'videocall-meeting-types/**'
+      - 'dbmate/**'
+      # the module and its test
+      - 'module.nix'
+      - '.github/workflows/nixos-single-box-test.yaml'
+      # Nix build system
+      - 'default.nix'
+      - 'release.nix'
+      - 'nix/**'
+
+jobs:
+  single-box:
+    name: services.videocall single box (NixOS VM)
+    runs-on: ubuntu-latest
+    # On a cache miss this builds meeting-api, the media servers and the UI.
+    timeout-minutes: 45
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      # NixOS VM tests need /dev/kvm (see nixos-cli-device-test.yaml).
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: videocall-rs
+          # pull works tokenless (public cache); push activates once the
+          # CACHIX_AUTH_TOKEN repo secret exists
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Run the single-box VM test
+        run: nix-build release.nix -A tests.single-box --no-out-link

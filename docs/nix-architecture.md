@@ -113,7 +113,8 @@ to *update* pins: `make pins-update` (= `nixtamal refresh && nixtamal lock`).
 ## File layout
 
 ```
-default.nix                    # entry point: { shells, packages, images }
+default.nix                    # entry point: { shells, packages, images, tests, nixosModules }
+module.nix                     # -> ./nix/module.nix (NixOS module import path)
 shell.nix                      # -> (import ./default.nix {}).shells.default
 release.nix                    # CI/deploy surface: one attr per artifact
 nix/
@@ -122,7 +123,10 @@ nix/
   rust.nix                     # toolchains + makeRustPlatform wiring
   shells.nix                   # devShells (ported verbatim from the old flake) + shells.dev
   dev-stack.nix                # native dev stack: process-compose config + middleware wrappers
-  packages.nix                 # buildRustPackage per service + dioxus dist
+  packages.nix                 # buildRustPackage per service + dioxus dist + migrations
+  module.nix                   # NixOS module services.videocall (docs/SELF_HOSTING_NIXOS.md)
+  ui-config.nix                # config.js heredoc shared by the UI image, e2eStack, the module
+  tests/                       # NixOS VM tests: cli-device-enrollment, single-box
   images/common.nix            # shared streamLayeredImage helper
   images/<service>.nix         # one file per image
   dioxus-ui-component-tests.sh

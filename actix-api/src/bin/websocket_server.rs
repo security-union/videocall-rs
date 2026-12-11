@@ -19,10 +19,25 @@
 use actix::Actor;
 use actix_web::{web, App, HttpServer};
 use sec_api::{
-    actors::chat_server::ChatServer, lobby::ws_connect_authenticated, models::AppState,
-    server_diagnostics::ServerDiagnostics, session_manager::SessionManager, version,
+    actors::chat_server::ChatServer, constants::ACTIX_HOST, lobby::ws_connect_authenticated,
+    models::AppState, server_diagnostics::ServerDiagnostics, session_manager::SessionManager,
+    version,
 };
+use std::net::IpAddr;
 use tracing::info;
+
+/// Bind address used when `ACTIX_HOST` is unset: every interface.
+const DEFAULT_ACTIX_HOST: &str = "0.0.0.0";
+
+/// Parses the `ACTIX_HOST` value into an IP address. `None` (unset) falls
+/// back to [`DEFAULT_ACTIX_HOST`]; anything that is not an IPv4 or IPv6
+/// literal is an error.
+fn parse_bind_host(raw: Option<&str>) -> Result<IpAddr, String> {
+    let host = raw.unwrap_or(DEFAULT_ACTIX_HOST);
+    host.parse::<IpAddr>().map_err(|e| {
+        format!("ACTIX_HOST must be an IPv4 or IPv6 address (e.g. 127.0.0.1), got {host:?}: {e}")
+    })
+}
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -32,6 +47,8 @@ async fn main() -> std::io::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     info!("start");
+
+    let bind_host = parse_bind_host(ACTIX_HOST.as_deref()).unwrap_or_else(|e| panic!("{e}"));
 
     let nats_url = std::env::var("NATS_URL").expect("NATS_URL env var must be defined");
     let nats_client = async_nats::ConnectOptions::new()
@@ -71,7 +88,7 @@ async fn main() -> std::io::Result<()> {
             .route("/version", web::get().to(version::websocket_version))
     })
     .bind((
-        "0.0.0.0",
+        bind_host,
         std::env::var("ACTIX_PORT")
             .unwrap_or_else(|_| String::from("8080"))
             .parse::<u16>()
@@ -79,4 +96,35 @@ async fn main() -> std::io::Result<()> {
     ))?
     .run()
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn unset_defaults_to_all_interfaces() {
+        assert_eq!(parse_bind_host(None), Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    }
+
+    #[test]
+    fn accepts_ipv4_and_ipv6_literals() {
+        assert_eq!(
+            parse_bind_host(Some("127.0.0.1")),
+            Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(
+            parse_bind_host(Some("::1")),
+            Ok(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
+    }
+
+    #[test]
+    fn rejects_non_ip_values() {
+        for bad in ["", "localhost", "127.0.0.1:8080", "0.0.0.0 "] {
+            let err = parse_bind_host(Some(bad)).expect_err(bad);
+            assert!(err.contains("ACTIX_HOST"), "{err}");
+        }
+    }
 }

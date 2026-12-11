@@ -61,7 +61,7 @@ jobs:
           - name: actix-services
             attrs: -A images.media-server -A images.websocket-server -A images.webtransport-server -A images.metrics-server -A images.server-stats -A packages.videocall-api-bins -A packages.websocket-server -A packages.webtransport-server -A packages.metrics-server -A packages.server-stats
           - name: meeting-api-and-bot
-            attrs: -A images.meeting-api -A images.bot -A packages.meeting-api -A packages.bot
+            attrs: -A images.meeting-api -A images.bot -A packages.meeting-api -A packages.bot -A packages.migrations
           - name: dioxus-ui
             attrs: -A images.dioxus-ui -A packages.dioxus-ui-dist -A packages.videocall-theme-gallery -A packages.wasmBindgenCli
           - name: website-and-vlog

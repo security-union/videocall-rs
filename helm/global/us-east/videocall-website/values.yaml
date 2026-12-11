@@ -12,7 +12,7 @@ videocall-website:
   image:
     repository: securityunion/video-call-rs-website
     pullPolicy: IfNotPresent
-    tag: main-343ac765@sha256:cb5b8c62e4cafff874d600873046c01aafba03bdcbeeb7532f7dc83cc6c3a37e
+    tag: main-ef582895@sha256:cb5b8c62e4cafff874d600873046c01aafba03bdcbeeb7532f7dc83cc6c3a37e
 
   resources:
     limits:

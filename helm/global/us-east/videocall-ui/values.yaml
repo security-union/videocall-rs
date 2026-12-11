@@ -7,7 +7,7 @@ videocall-ui:
   image:
     repository: securityunion/videocall-dioxus-ui
     pullPolicy: IfNotPresent
-    tag: main-adbc8125@sha256:2d544d8c66e808d14ec959d31439c90370f8cfd8b7ddf390827a049597e02ac3
+    tag: main-336ebf02@sha256:7f67a9ac47ce108b040243511f3a466fd7a2529e41c39aec7824deabd703134b
 
   resources:
     limits:

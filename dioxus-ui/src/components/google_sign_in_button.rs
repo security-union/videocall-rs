@@ -3,20 +3,33 @@
  * Licensed under MIT OR Apache-2.0
  */
 
-//! Google "Sign in with Google" button using the official GSI Material Design
-//! dark-theme styling from Google's Identity Services branding guidelines.
+//! Google sign-in button using the official GSI Material Design dark-theme
+//! styling from Google's Identity Services branding guidelines.
 
 use dioxus::prelude::*;
 use videocall_theme::{Button, ButtonSize};
 
 #[component]
-pub fn GoogleSignInButton(onclick: EventHandler<MouseEvent>) -> Element {
+pub fn GoogleSignInButton(
+    onclick: EventHandler<MouseEvent>,
+    /// Visible label. The login page says "Continue with Google".
+    #[props(default = "Sign in with Google".to_string())]
+    label: String,
+    /// `data-testid` on the button.
+    #[props(default)]
+    testid: Option<String>,
+    /// `data-provider` on the button: the provider name it signs in with.
+    #[props(default)]
+    provider: Option<String>,
+) -> Element {
     rsx! {
         Button {
             size: ButtonSize::Large,
             block: true,
             class: "gsi-material-button",
             onclick: move |e| onclick.call(e),
+            "data-testid": testid,
+            "data-provider": provider,
             span { class: "gsi-material-button-icon",
                 svg {
                     version: "1.1",
@@ -30,7 +43,7 @@ pub fn GoogleSignInButton(onclick: EventHandler<MouseEvent>) -> Element {
                         path { fill: "none", d: "M0 0h48v48H0z" }
                 }
             }
-            span { class: "gsi-material-button-contents", "Sign in with Google" }
+            span { class: "gsi-material-button-contents", "{label}" }
         }
     }
 }

@@ -5,7 +5,7 @@ CREATE TABLE oauth_requests (
     csrf_state TEXT UNIQUE,
     return_to TEXT,
     nonce TEXT
-, created_at TEXT, browser_binding_hash TEXT);
+, created_at TEXT, browser_binding_hash TEXT, provider TEXT);
 CREATE TABLE users (
     email TEXT PRIMARY KEY CHECK (length(email) <= 255),
     access_token TEXT,
@@ -13,7 +13,7 @@ CREATE TABLE users (
     name TEXT,
     created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now')),
     last_login TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now'))
-);
+, legacy_issuer TEXT, legacy_until TEXT);
 CREATE TABLE meetings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     room_id TEXT NOT NULL CHECK (length(room_id) <= 255),
@@ -87,8 +87,22 @@ CREATE TABLE devices (
 );
 CREATE INDEX idx_devices_user_live ON devices(user_id) WHERE revoked_at IS NULL;
 CREATE INDEX idx_oauth_requests_created_at ON oauth_requests(created_at);
+CREATE TABLE identities (
+    provider       TEXT NOT NULL CHECK (length(provider) BETWEEN 1 AND 64),
+    issuer         TEXT NOT NULL CHECK (length(issuer) BETWEEN 1 AND 2048),
+    subject        TEXT NOT NULL CHECK (length(subject) BETWEEN 1 AND 255),
+    user_id        TEXT NOT NULL REFERENCES users(email) ON DELETE CASCADE,
+    email          TEXT,
+    email_verified INTEGER CHECK (email_verified IS NULL OR email_verified IN (0, 1)),
+    created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now')),
+    last_login     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00','now')),
+    PRIMARY KEY (provider, issuer, subject)
+);
+CREATE INDEX idx_identities_user_id ON identities(user_id);
 -- Dbmate schema migrations
 INSERT INTO "schema_migrations" (version) VALUES
   ('20220807000000'),
   ('20261125000000'),
-  ('20261126000000');
+  ('20261126000000'),
+  ('20261130000000'),
+  ('20261201000000');

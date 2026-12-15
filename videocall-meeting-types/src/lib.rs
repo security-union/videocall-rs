@@ -19,6 +19,7 @@
 
 pub mod device;
 pub mod error;
+pub mod login;
 pub mod requests;
 pub mod responses;
 pub mod token;

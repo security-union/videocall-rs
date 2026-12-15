@@ -23,6 +23,7 @@ pub(crate) mod constants;
 pub mod db;
 pub mod device_auth;
 pub mod error;
+pub mod identity;
 pub mod nats_events;
 pub mod oauth;
 pub mod routes;

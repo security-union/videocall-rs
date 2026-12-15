@@ -43,8 +43,39 @@ env:
   - name: CORS_ALLOWED_ORIGIN
     value: "https://app.videocall.rs"
   # --- OAuth / OIDC ---
-  # Set OAUTH_ISSUER for OIDC discovery (auto-populates auth/token/jwks URLs, see below).
+  # OAUTH_ISSUER is required whenever OAUTH_CLIENT_ID is set: meeting-api pins the ID
+  # token's iss to it and won't start without it. It also drives OIDC discovery
+  # (auto-populates auth/token/jwks URLs, see below).
   # OAUTH_ISSUER is base URI, e.g. https://accounts.google.com or https://acme.okta.com/oauth2/default
+  # Optional: OAUTH_PROVIDER_NAME (default "google"; a-z, 0-9 and -, at most 32),
+  # OAUTH_ASSUME_EMAIL_VERIFIED (default "false"), OAUTH_DISPLAY_NAME, OAUTH_PROMPT
+  # (Google defaults to select_account), OAUTH_LEGACY_ISSUER (an issuer or "none"),
+  # OAUTH_AUTHORITATIVE_DOMAINS (non-Google only: domains it may link existing accounts for).
+  # Several providers: set OAUTH_PROVIDERS=google,okta and give each provider the same
+  # variables prefixed with its name (OAUTH_GOOGLE_CLIENT_ID, OAUTH_OKTA_ISSUER, ...);
+  # the unprefixed ones below are then ignored. A refused browser login is sent to
+  # AFTER_LOGIN_URL's origin at /login/refused?error=<CODE>&provider=<name>.
+  # See docs/OAUTH_HELM_CONFIGURATION.md ("Several providers").
+  # The template passes this list through verbatim, so extra OAUTH_<NAME>_* entries
+  # and per-provider secrets need no chart change. Example (one secret per provider):
+  #   - name: OAUTH_PROVIDERS
+  #     value: "google,okta"            # keep the existing provider first
+  #   - name: OAUTH_LEGACY_ISSUER
+  #     value: "https://accounts.google.com"
+  #   - name: OAUTH_GOOGLE_ISSUER
+  #     value: "https://accounts.google.com"
+  #   - name: OAUTH_GOOGLE_CLIENT_ID
+  #     valueFrom: { secretKeyRef: { name: google-oauth-credentials, key: client-id } }
+  #   - name: OAUTH_GOOGLE_SECRET
+  #     valueFrom: { secretKeyRef: { name: google-oauth-credentials, key: client-secret } }
+  #   - name: OAUTH_GOOGLE_REDIRECT_URL
+  #     value: "https://api.videocall.rs/login/callback"
+  #   - name: OAUTH_OKTA_ISSUER
+  #     value: "https://acme.okta.com/oauth2/default"
+  #   - name: OAUTH_OKTA_CLIENT_ID
+  #     valueFrom: { secretKeyRef: { name: okta-oauth-credentials, key: client-id } }
+  #   - name: OAUTH_OKTA_REDIRECT_URL
+  #     value: "https://api.videocall.rs/login/callback"
   - name: OAUTH_ISSUER
     value: ""
   - name: OAUTH_CLIENT_ID

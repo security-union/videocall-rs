@@ -15,9 +15,9 @@
 
 use std::sync::Arc;
 
-use crate::config::{Config, DeviceAuthConfig, OAuthConfig};
+use crate::config::{Config, DeviceAuthConfig, OAuthProviders};
 use crate::db::DbPool;
-use crate::oauth::JwksCache;
+use crate::oauth::JwksCaches;
 
 /// Application state shared across all request handlers.
 #[derive(Clone)]
@@ -30,11 +30,12 @@ pub struct AppState {
     pub token_ttl_secs: i64,
     /// Session JWT time-to-live in seconds.
     pub session_ttl_secs: i64,
-    /// OAuth configuration. `None` disables OAuth endpoints.
-    pub oauth: Option<OAuthConfig>,
-    /// JWKS key cache for ID token signature verification. `None` when JWKS is
-    /// not configured (falls back to unverified decode).
-    pub jwks_cache: Option<Arc<JwksCache>>,
+    /// The OIDC providers, in configured order. `None` disables the login
+    /// endpoints.
+    pub oauth: Option<Arc<OAuthProviders>>,
+    /// Each provider's JWKS cache, by provider name. A provider without one
+    /// can't complete a login: ID tokens are never read unverified.
+    pub jwks_cache: Option<Arc<JwksCaches>>,
     /// Cookie domain (e.g. ".example.com"), or `None` for default.
     pub cookie_domain: Option<String>,
     /// Name of the session cookie (default: "session").
@@ -57,15 +58,14 @@ impl AppState {
         let jwks_cache = config
             .oauth
             .as_ref()
-            .and_then(|o| o.jwks_url.as_ref())
-            .map(|url| JwksCache::new(url.clone()));
+            .map(|providers| Arc::new(JwksCaches::for_providers(providers)));
 
         Self {
             db,
             jwt_secret: config.jwt_secret.clone(),
             token_ttl_secs: config.token_ttl_secs,
             session_ttl_secs: config.session_ttl_secs,
-            oauth: config.oauth.clone(),
+            oauth: config.oauth.clone().map(Arc::new),
             jwks_cache,
             cookie_domain: config.cookie_domain.clone(),
             cookie_name: config.cookie_name.clone(),

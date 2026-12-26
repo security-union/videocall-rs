@@ -34,6 +34,7 @@ use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
+use web_sys::CodecState;
 use web_sys::ConstrainDomStringParameters;
 use web_sys::HtmlVideoElement;
 use web_sys::LatencyMode;
@@ -875,7 +876,12 @@ impl CameraEncoder {
                 // over with a keyframe. Only if that keeps failing is the
                 // camera reported as failed, once: the UI turns the camera
                 // off on that report.
-                if encoder_failed.replace(false) {
+                //
+                // `state()` is checked as well as the error callback: some
+                // browsers close the encoder without firing it, and calling
+                // encode() on a closed codec errors once per frame with no
+                // recovery.
+                if encoder_failed.replace(false) || video_encoder.state() == CodecState::Closed {
                     let mut health = encoder_health.borrow_mut();
                     let failures = health.failures() + 1;
                     if health.on_failure() == Recovery::GiveUp {
@@ -983,8 +989,12 @@ impl CameraEncoder {
             capture.clear_if(&session);
             media_track.stop();
             log::info!("CameraEncoder: stopped");
-            if let Err(e) = video_encoder.close() {
-                error!("Error closing video encoder: {e:?}");
+            // close() on an already-closed codec errors; skip it to keep a
+            // clean shutdown log after a GiveUp.
+            if video_encoder.state() != CodecState::Closed {
+                if let Err(e) = video_encoder.close() {
+                    error!("Error closing video encoder: {e:?}");
+                }
             }
         });
     }

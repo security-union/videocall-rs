@@ -35,6 +35,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::ConstrainDomStringParameters;
+use web_sys::ConstrainLongRange;
 use web_sys::HtmlVideoElement;
 use web_sys::LatencyMode;
 use web_sys::MediaStream;
@@ -646,18 +647,35 @@ impl CameraEncoder {
             let constraints = MediaStreamConstraints::new();
             let media_info = web_sys::MediaTrackConstraints::new();
 
+            // Ask for the current quality tier's resolution up front so the
+            // camera opens near the size the encoder wants. Opening at the
+            // device default (usually 1080p) forces an immediate reconfigure
+            // of the encoder. `ideal` rather than `exact`: a camera without
+            // the mode still opens at its closest supported one.
+            let tier_cap = {
+                let stats = camera_rate.borrow().stats(monotonic_now_ms());
+                FrameSize::new(stats.tier_width, stats.tier_height)
+            };
+            if !tier_cap.is_empty() {
+                let width = ConstrainLongRange::new();
+                width.set_ideal(tier_cap.width as i32);
+                media_info.set_width_constrain_long_range(&width);
+                let height = ConstrainLongRange::new();
+                height.set_ideal(tier_cap.height as i32);
+                media_info.set_height_constrain_long_range(&height);
+            }
+
             // Force exact deviceId match (avoids partial/ideal matching surprises).
             if device_id.is_empty() {
                 log::warn!("Camera device_id is empty, using default constraint");
-                constraints.set_video(&JsValue::TRUE);
             } else {
                 let exact = ConstrainDomStringParameters::new();
                 exact.set_exact_str(&device_id);
 
                 log::debug!("CameraEncoder: deviceId.exact = {}", device_id);
                 media_info.set_device_id_constrain_dom_string_parameters(&exact);
-                constraints.set_video(&media_info.into());
             }
+            constraints.set_video(&media_info.into());
 
             constraints.set_audio(&Boolean::from(false));
 
